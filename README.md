@@ -15,7 +15,7 @@ mid-tier cloud model.
 ```
 mcp-server/server.py     the MCP server (single file, ~2,200 lines, no framework beyond mcp+httpx)
 claude-code/CLAUDE.md    the delegation doctrine — every rule was measured before it was written
-scripts/                 opencode config for the same worker; a decode-speed probe
+claude-code/mcp-config.example.json   the ~/.claude.json block
 gcp/                     an alternative deployment: the same worker on a spot GPU VM
 ```
 
@@ -64,6 +64,19 @@ register the server in `~/.claude.json`:
     "WORKER_BASE_URL": "http://127.0.0.1:1234/v1"
   }
 }
+```
+
+Before trusting the setup, prove the model can emit a tool call — a config
+that merely parses proves nothing, and a model that cannot call tools cannot
+drive `delegate_agentic`:
+
+```bash
+curl -s http://127.0.0.1:1234/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "qwen/qwen3.8-27b",
+  "messages": [{"role":"user","content":"What files are in /tmp? Use the tool."}],
+  "tools": [{"type":"function","function":{"name":"list_files","parameters":
+             {"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],
+  "max_tokens": 200}' | python3 -c "import json,sys; print(json.load(sys.stdin)['choices'][0]['message'].get('tool_calls') or 'NO TOOL CALL — this model will not work as an agent')"
 ```
 
 Then paste the parts of `claude-code/CLAUDE.md` you want into your own
