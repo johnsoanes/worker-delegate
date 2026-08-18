@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "worker-delegate": {
+      "command": "/ABSOLUTE/PATH/TO/worker-delegate/mcp-server/.venv/bin/python",
+      "args": ["/ABSOLUTE/PATH/TO/worker-delegate/mcp-server/server.py"],
+      "env": {
+        "WORKER_BASE_URL": "http://127.0.0.1:1234/v1",
+        "WORKER_MODEL": "qwen/qwen3.8-27b",
+        "WORKER_START_HINT": "start it with: lms server start --port 1234 && lms load qwen/qwen3.8-27b --context-length 65536 --gpu max"
+      }
+    }
+  }
+}
