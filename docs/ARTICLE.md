@@ -8,7 +8,7 @@ First, the hardware, so you can place the numbers. All of this ran on a MacBook 
 
 If you watch a frontier model drive an agentic coding session, most of its output tokens go to work that plainly doesn't need a frontier model. I counted, across 65 million output tokens on one machine: 0.7% of retrieval went through an indexed tool instead of raw file reads, 1.2% of execution got delegated instead of typed directly, and 100% of the tokens ran on the most expensive tier. One session had 1,875 read calls, 1,110 test runs and 775 edits against 56 delegations — call it 159,000 frontier output tokens per delegation.
 
-What surprised me wasn't the ratio. It was that I'd tried to fix this before, more than once, and every attempt had failed on adoption rather than design — and I'd never measured that. Writing doctrine into a config file changed behavior by exactly 0%. A tool with a hook that fires at the moment of decision actually got used. That's the lesson I'd generalize: tier by phase, and give each tier plumbing, not prose.
+What surprised me wasn't the ratio. It was that I'd tried to fix this before, more than once, and every attempt had failed on adoption rather than design — and I'd never measured that. Writing doctrine into a config file changed behaviour by exactly 0%. A tool with a hook that fires at the moment of decision actually got used. That's the lesson I'd generalise: tier by phase, and give each tier plumbing, not prose.
 
 ## The architecture that came out of it
 
@@ -28,7 +28,7 @@ Why best-of-N instead of one careful attempt? On a 30-test benchmark oracle, sin
 
 Two additions came from actually reading one of those "perfect" 30/30 files:
 
-**A linter that gates every round.** The winning file contained three abandoned attempts still executing before the one that worked, a `while(true)`, two 100,000-iteration "bounds", and the exact millisecond division the spec had forbidden — all invisible to a green test suite. The linter fails the round on those classes, so selection now favors drafts that pass tests *and* lint. It's a gate, not a score; folding lint findings into the pass count would corrupt the ratchet.
+**A linter that gates every round.** The winning file contained three abandoned attempts still executing before the one that worked, a `while(true)`, two 100,000-iteration "bounds", and the exact millisecond division the spec had forbidden — all invisible to a green test suite. The linter fails the round on those classes, so selection now favours drafts that pass tests *and* lint. It's a gate, not a score; folding lint findings into the pass count would corrupt the ratchet.
 
 **A default reasoning level of "low".** At "none" the model deliberated anyway — inside the artifact. Giving it a little sanctioned thinking kept it out of the code: same 30/30, zero abandoned attempts, every loop bounded, 275 lines instead of 331.
 
