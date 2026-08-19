@@ -535,10 +535,46 @@ def _beat(ctx, msg: str, done: float = 0.0, total: float | None = None) -> None:
         pass
 
 
+# Declaration keywords across the languages this loop is used on. A crude
+# regex, deliberately: it only has to catch NAMED declarations that vanish,
+# and under-counting is the safe direction (the guard fires only when it is
+# sure a name that was there is gone). No parser, no per-language plugin.
+_DECL_RE = re.compile(
+    r"^\s*(?:(?:public|private|internal|fileprivate|open|static|final|override|"
+    r"async|export|default|abstract|suspend|inline|const|declare|readonly)\s+)*"
+    r"(?:func|function|def|class|struct|enum|protocol|interface|trait|impl|type|"
+    r"fun|object|extension|actor|typealias|let|var|val|const)\s+"
+    r"(?:mutating\s+)?`?([A-Za-z_][A-Za-z0-9_]*)`?", re.M)
+
+
+def _declared_names(text: str) -> set[str]:
+    return set(_DECL_RE.findall(text))
+
+
+def _dropped_symbols(before: str, after: str) -> list[str]:
+    """Names declared in `before` that no longer appear ANYWHERE in `after`.
+    'Anywhere' (not just as declarations) so a rename-in-place or a move
+    into a nested scope does not false-positive; only a genuine vanishing does."""
+    if not before.strip():
+        return []
+    gone = []
+    for name in sorted(_declared_names(before)):
+        if not re.search(r"\b" + re.escape(name) + r"\b", after):
+            gone.append(name)
+    return gone
+
+
 def _run_verify(cmd: str, cwd: Path, timeout: float) -> dict:
     try:
-        p = subprocess.run(cmd, shell=True, cwd=str(cwd), timeout=timeout,
-                           capture_output=True, text=True)
+        # PIPEFAIL. A pipeline's exit status is its LAST command's, and
+        # `| tail -30` / `| grep ...` is the natural thing for a caller to
+        # write — so a BUILD FAILED piped to tail exits 0 and scores GREEN.
+        # Field report 2026-08-19: an agentic run reported ALL GREEN 1/1 for a
+        # Swift build that had failed with "cannot find type in scope".
+        # Run everything under bash -o pipefail so the first failing stage
+        # decides. (bash, not sh: pipefail is not POSIX.)
+        p = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], cwd=str(cwd),
+                           timeout=timeout, capture_output=True, text=True)
         out, code, timed_out = (p.stdout or "") + (p.stderr or ""), p.returncode, False
     except subprocess.TimeoutExpired as e:
         out = ((e.stdout or b"").decode(errors="replace")
@@ -1986,8 +2022,28 @@ def _delegate_agentic_impl(
               f = (sandbox / rel).resolve()
               if not str(f).startswith(str(sandbox.resolve())):
                   return "refused: path escapes the project"
+              new_content = str(args.get("content", ""))
+              # SYMBOL-DROP GUARD. Field report 2026-08-19: told to ADD four
+              # methods to a 22-method Swift service, the model wrote a file
+              # containing only the four — header, @MainActor, init, import
+              # and 21 endpoints gone — despite an explicit instruction that
+              # every existing method must survive. The toolset has
+              # write_file and no patch tool, so a whole-file write from a
+              # model that has not read the file IS a delete. Refuse any
+              # write to a PRE-EXISTING target that drops names it declared,
+              # and hand back the list so the next attempt keeps them.
+              if f.is_file():
+                  dropped = _dropped_symbols(f.read_text(), new_content)
+                  if dropped:
+                      shown = ", ".join(dropped[:12]) + (" …" if len(dropped) > 12 else "")
+                      return (f"REFUSED: that write would DELETE {len(dropped)} "
+                              f"symbol(s) that {rel} currently declares: {shown}. "
+                              f"This is an EDIT of an existing file — read it first "
+                              f"with read_file, then write the WHOLE file with every "
+                              f"existing declaration kept and your additions in place. "
+                              f"Nothing was written.")
               f.parent.mkdir(parents=True, exist_ok=True)
-              f.write_text(str(args.get("content", "")))
+              f.write_text(new_content)
               if _hash_files(sandbox, protected) != guard:
                   return "REFUSED: that write touched a protected file; reverted."
               # FORCED VERIFICATION. Measured 2026-08-13: left to its own
@@ -2051,14 +2107,28 @@ def _delegate_agentic_impl(
       # verify after each write gives the model real feedback to steer by,
       # where reading gives it only more to read. Discovery still happens —
       # after the first write, and pointed at concrete failures.
-      if write_first:
-          opening = ("Your FIRST action must be write_file: write a complete first "
-                     "draft of every file you may edit, from what the goal tells "
-                     "you, BEFORE reading anything. The verify that runs after the "
-                     "write will tell you exactly what is wrong; then use the search "
-                     "and read tools to fix it. Do not read first.")
-      else:
-          opening = "Start by inspecting the current state, then make changes, then verify."
+      # WRITE-FIRST IS ONLY FOR FILES THAT DO NOT EXIST YET. On a file that
+      # already has content, "write from what the goal tells you, before
+      # reading" is an instruction to overwrite what you have never seen —
+      # field report 2026-08-19: 21 endpoints deleted. Split by target.
+      new_targets = [t for t in targets
+                     if not (root / t).is_file() or not (root / t).read_text().strip()]
+      edit_targets = [t for t in targets if t not in new_targets]
+      parts = []
+      if write_first and new_targets:
+          parts.append(f"NEW files ({', '.join(new_targets)}): your FIRST action must "
+                       f"be write_file — write a complete first draft from what the goal "
+                       f"tells you, BEFORE reading anything else. The verify after the "
+                       f"write tells you what is wrong; then search/read to fix it.")
+      if edit_targets:
+          parts.append(f"EXISTING files ({', '.join(edit_targets)}): these already have "
+                       f"content that MUST survive. read_file each one FIRST, then write "
+                       f"the whole file back with every existing declaration kept and "
+                       f"your changes in place. A write that drops existing symbols is "
+                       f"refused.")
+      if not parts:
+          parts.append("Start by inspecting the current state, then make changes, then verify.")
+      opening = "\n".join(parts)
       user = (f"## GOAL\n{goal}\n\n## FILES YOU MAY EDIT\n{', '.join(targets)}\n"
               f"\n## ORACLE\nThe command `{verify_cmd}` must pass completely.\n"
               + opening)

@@ -521,6 +521,32 @@ shared package. Three findings, all fixed in server.py that day:
   was inexpressible. Fixed by review, with a test. 241 green. The review
   discipline does not go away because the loop is local.
 
+*WRITE-FIRST IS DESTRUCTIVE ON AN EDIT — AND A PIPED verify_cmd LIES
+(field report 2026-08-19).* Told to ADD four methods to a 22-method Swift
+service, the agentic loop delivered a file containing only the four —
+header, @MainActor, init, import and 21 endpoints gone — despite an explicit
+instruction that every existing method must survive, and reported ALL GREEN
+1/1 for a build that had FAILED. Two causes, both now closed in server.py:
+- The verify_cmd ended `| tail -30`; a pipeline's status is its LAST
+  command's, so BUILD FAILED exited 0. Every verify_cmd now runs under
+  `bash -o pipefail -c`. Piping to tail/grep is the natural thing to write
+  and it silently disabled the oracle.
+- The toolset has write_file and no patch tool, so "write first, from what
+  the goal tells you, before reading" on an EXISTING file is an instruction
+  to overwrite what the model has never seen. Write-first (the rule that
+  unlocked the outbox) is now applied ONLY to targets that do not yet exist;
+  existing targets get "read first, then write the whole file back with
+  every declaration kept". And a SYMBOL-DROP GUARD refuses any write to a
+  pre-existing target that drops names it declared, handing back the list
+  ("would DELETE 5 symbols: JSONObjectBody, deleteCheckIn, ...") — the
+  stated property ("every method must survive") did nothing; the structural
+  refusal did. Reproduced end to end with a scripted worker: destructive
+  write refused, model reads, rewrites whole, delivers a,b,c+d, 2/2.
+Running tally after five agentic runs: strong at whole new artefacts from
+bounded context, weak at surgical edits to large existing files — exactly
+what SHAPE FIRST already says. The guard makes the weak case fail loudly
+instead of shipping a deletion.
+
 *REGENERATE, DO NOT REPAIR (measured 2026-08-13, head to head).* Given a
 file with three injected defects and a 15-test oracle, `delegate_verified`
 (regenerates the whole file from the spec, best-of-3) scored 15/15 in 80s;
