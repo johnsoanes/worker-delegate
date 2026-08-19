@@ -1,0 +1,263 @@
+# Claude directs, a local model writes the code
+
+*A practical guide to putting a local open-weight model behind Claude Code, so
+the frontier model does the thinking and a free model does the typing.*
+
+The idea is simple. Claude Code plans the work, writes the specification and
+the acceptance tests, and reviews what comes back. A local model does the
+generation, behind a test gate it never sees. You keep the judgment on the
+expensive tier and move the volume to a model that costs nothing to run.
+
+This is how to set it up and how to drive it.
+
+---
+
+## What you need
+
+| | |
+|---|---|
+| **Machine** | Apple silicon with enough unified memory to hold the model. Mine is an M1 Max, 64 GB. |
+| **Server** | [LM Studio](https://lmstudio.ai) — serves an OpenAI-compatible API on `localhost:1234`. LM Studio Bionic is a nicer UI over the same server if you want to drive the model by hand. |
+| **Model** | Anything trained for tool use. I run **Qwen3.8-27B**, MLX 8-bit — 29.5 GB resident, ~10.7 tok/s decode, ~75 tok/s prefill. |
+| **Orchestrator** | Claude Code. |
+| **Index** *(optional)* | [tokensave](https://github.com/aovestdipaperino/tokensave), if you want the local model to find its own context. See `TOKENSAVE-SETUP.md`. |
+
+On throughput: 10.7 tok/s is slow by cloud standards and it does not matter as
+much as you would think. You are not watching it type. You hand it a task with
+a test suite attached and read the result. Pick the model on quality per
+attempt, not tokens per second.
+
+## Install
+
+```bash
+git clone https://github.com/johnsoanes/worker-delegate
+cd worker-delegate/mcp-server
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+```
+
+Load your model in LM Studio, then register the server in `~/.claude.json`:
+
+```json
+"worker-delegate": {
+  "command": "/path/to/worker-delegate/mcp-server/.venv/bin/python",
+  "args": ["/path/to/worker-delegate/mcp-server/server.py"],
+  "env": {
+    "WORKER_MODEL": "qwen/qwen3.8-27b",
+    "WORKER_BASE_URL": "http://127.0.0.1:1234/v1"
+  },
+  "timeout": 7200000
+}
+```
+
+That `timeout` matters: the loops legitimately run for tens of minutes.
+
+**Then prove the model can emit a tool call.** A config that merely parses
+tells you nothing, and a model that cannot call tools cannot drive the agentic
+loop:
+
+```bash
+curl -s http://127.0.0.1:1234/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "qwen/qwen3.8-27b",
+  "messages": [{"role":"user","content":"What files are in /tmp? Use the tool."}],
+  "tools": [{"type":"function","function":{"name":"list_files","parameters":
+             {"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],
+  "max_tokens": 200}' | python3 -c "import json,sys; print(json.load(sys.stdin)['choices'][0]['message'].get('tool_calls') or 'NO TOOL CALL')"
+```
+
+Finally, paste the parts of `claude-code/CLAUDE.md` you want into your own
+`~/.claude/CLAUDE.md`. That file is the operating doctrine — when to delegate,
+how to shape a task, what to check on the way back. The tools without it are a
+slower way to write code.
+
+## The three ways to delegate
+
+Pick by **who does the discovery**.
+
+### 1. `delegate_task` — you have the context, you want a draft
+
+```
+delegate_task(task_spec, file_context="", context_files="", workdir="",
+              acceptance_criteria="", style_exemplar="", thinking=True)
+```
+
+One round trip. You supply the spec and the file contents — either inline in
+`file_context`, or as `context_files="src/a.kt,src/b.kt"` which the server
+reads off disk so the contents never pass through your own context window. Back
+comes a PLAN and a unified diff. The worker never touches your disk; you apply
+what you have reviewed.
+
+Use it for quick mechanical work where you can already name every file.
+
+### 2. `delegate_verified` — you have an oracle, you want it to converge
+
+```
+delegate_verified(task_spec, workdir, target_files, verify_cmd,
+                  context_files="", protect="", samples=3, max_revisions=2,
+                  reasoning="low", lint=True, round_timeout=120)
+```
+
+This is the workhorse. What happens:
+
+1. Your project tree is copied into a throwaway sandbox. Build caches are
+   excluded (`.build`, `DerivedData`, `node_modules`, `target`, …) — several
+   have absolute paths baked in and are worse than useless at a new location.
+2. The untouched sandbox is scored first. That baseline is the floor.
+3. **N independent drafts** are generated. Sample 1 runs greedy for a
+   reproducible anchor; later samples sample, so best-of-N has something to
+   choose between.
+4. Each draft is written, `verify_cmd` runs, the best score wins.
+5. **Revision rounds under a ratchet:** a revision is kept only if it *strictly*
+   improves. Otherwise it is reverted.
+
+Why best-of-N rather than one careful attempt: on a 30-test benchmark, six
+single-shot samples with identical prompts scored **0, 0, 3, 4, 24, 29**. That
+spread is wider than any effect worth tuning. The loop is the safety net. Under
+it, the same task lands 30/30.
+
+For UI work, add `render_cmd` and `judge_spec` and the model — a VLM — judges a
+screenshot of its own output after the tests pass, with named visual defects
+driving extra rounds under the same ratchet.
+
+### 3. `delegate_agentic` — finding the context *is* the work
+
+```
+delegate_agentic(goal, workdir, target_files, verify_cmd, protect="",
+                 max_iterations=12, samples=3, reasoning="low",
+                 write_first=True, round_timeout=180)
+```
+
+Here the model gets tools and goes looking. Eight of them, declared on every
+request — the schemas *are* the instructions, nothing is configured in LM
+Studio:
+
+| tool | what it does |
+|---|---|
+| `search_symbols` | find symbols by name or keyword across the indexed repo |
+| `task_context` | describe the task in plain English, get the relevant code |
+| `read_symbol` | one symbol's source without reading its file |
+| `callers_of` | where a symbol is used |
+| `read_file` | exact current contents |
+| `write_file` | create a new file, or replace one it has fully read |
+| `edit_file` | **surgical edit**: replace one exact `old_str` with `new_str` |
+| `run_verify` | run the oracle |
+
+The model emits structured tool calls; the server executes them and feeds the
+results back. Every write is followed by a forced verify, so it always knows
+whether an edit helped.
+
+**`edit_file` is what makes edits to existing files work.** Adding four methods
+to a 300-line service is not a whole-file rewrite — the model anchors on text
+that exists (a closing brace, an exports line) and replaces it with that text
+plus the addition. Measured on exactly that task: 20 tool calls, two surgical
+edits, all 21 original endpoints intact, clean build. The same task with only a
+whole-file write primitive cannot be done reliably, because the model would have
+to reproduce 300 lines faithfully to add four.
+
+**Rule of thumb:** if you can name the files in one line, use
+`delegate_verified` — it is roughly twice as fast. If naming them means reading
+the tree yourself, that reading *is* the work, and `delegate_agentic` does it
+locally instead of at frontier rates.
+
+Measured head-to-head on the same task (implement a module reusing two existing
+helpers, with a plausible retired decoy sitting beside them):
+
+* `delegate_verified`, spec naming both helpers and their paths: **8/8 in 206s**
+* `delegate_agentic`, told only "helpers exist under `src/lib`, some are retired": **8/8 in 443s** — it searched by description, read all three files including the decoy, and chose correctly
+
+Two more tools round it out: `ask_worker` for synthesis over a file bundle you
+assembled yourself, and `worker_status` to check the endpoint before a batch.
+
+## The rules the server enforces
+
+These are not suggestions in a prompt. They are structural, because a stated
+property gets ignored and a refusal does not.
+
+**Your test files are hashed and protected.** Anything in `protect` is
+fingerprinted before the run; any round that modifies one is rejected outright.
+The worker cannot make its own exam easier.
+
+**A write that deletes declarations is refused.** If a whole-file write to an
+existing target drops symbols the file currently declares, it is rejected and
+the model is handed the list of names — `REFUSED: that write would DELETE 21
+symbol(s): fetchCheckIns, submitCheckIn, …`. Use `edit_file` for edits.
+
+**Green must be true of the current state.** If a later write regresses a
+previously-green run, the loop re-verifies and refuses to report success for a
+state that no longer exists.
+
+**Zero writes is not success.** A run that finishes without writing any target
+file did no work, whatever the oracle says.
+
+**The baseline is checked first.** If `verify_cmd` is already green on the
+untouched tree, the report leads with a warning: this oracle detects breakage,
+not completion, and cannot tell work from no work. That usually means your
+oracle is a compile check when it needed to be a test that fails until the
+feature exists.
+
+**Every `verify_cmd` runs under `bash -o pipefail`.** Piping to `tail` or
+`grep` is the natural thing to write, and without pipefail a failing build
+piped to `tail` exits 0 and scores green.
+
+**Build failures are named as harness faults.** If the build dies before any
+test runs — a stale cache, a missing dependency, an env var — the loop reports
+`HARNESS FAULT` with the reproduce command instead of scoring a draft.
+
+**Unparsed runners are announced.** If the scorer cannot read your test
+runner's output it falls back to a binary pass/fail, which makes best-of-N inert
+— so it says so rather than presenting a meaningless number. Known formats:
+`node --test`, vitest/jest, mocha, pytest, `swift test`/XCTest.
+
+**A built-in linter gates every round** on defects a green suite lets through:
+unbounded loops, magic loop bounds, DST-unsafe millisecond arithmetic, and
+reasoning left behind in comments. It is a gate, not a score — a hit makes the
+round red, so selection favours drafts that pass tests *and* lint.
+
+**Thinking is per-request.** `reasoning_effort` is sent on every call:
+`none` | `minimal` | `low` | `medium` | `high` | `xhigh`. The loops default to
+`low`. At `none` the model still deliberates — it just does it *in the file*,
+leaving abandoned attempts in the code. A little sanctioned thinking keeps that
+out of the artifact.
+
+## Getting good results
+
+**Write the oracle first, and make it fail.** The worker never sees your tests.
+An oracle that passes before the work starts is a regression guard, not an
+acceptance test — the harness will warn you, but only you can write the test
+that fails until the feature exists.
+
+**Green means it satisfied the oracle, not that it is correct.** Best-of-N
+actively selects for drafts that dodge tests you did not write. The untested
+paths are still your review.
+
+**Give it whole artefacts, not scattered edits.** The local tier is strongest
+writing a new file, a self-contained module, a test suite, or a file-to-file
+port from a short spec. Surgical work across a large existing file is where it
+needs `edit_file` and close review.
+
+**Specify mechanisms, not properties.** "Must not drift across DST" gets
+ignored; "count calendar dates, step with `setDate`, never divide a millisecond
+delta" gets followed. Same for output form: "a top-level function declaration,
+no IIFE" rather than "a global function".
+
+**Read the comments in what comes back.** The consistent gap in local output is
+not correctness — it is thinner reasoning. On one task the generated code was
+byte-identical to a hand-written version except it had dropped the doc comment
+explaining the single non-obvious thing about those methods. Where comments are
+load-bearing, the comments are the review item.
+
+## What it handles now
+
+Across a run of real tasks on a production codebase:
+
+* **New files from a named context** — reliable, faithful, comments preserved
+* **Edits to existing files with context it discovers itself** — works
+  non-destructively via `edit_file`
+* **Doc comments and design gaps a green oracle cannot see** — still yours
+
+That covers most non-UI work. Screens are the one thing I still send to a cloud
+model, and not for quality reasons: it can run the application and look at it,
+which no local tier here can do.
+
+---
+
+Code and doctrine: **github.com/johnsoanes/worker-delegate**
