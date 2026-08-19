@@ -1805,10 +1805,29 @@ _AGENT_TOOLS = [
             "path": {"type": "string"}}, "required": ["path"]}}},
     {"type": "function", "function": {
         "name": "write_file",
-        "description": "Write a file you are allowed to edit. Full contents, not a diff.",
+        "description": ("Create a NEW file, or replace a whole file you have fully "
+                        "read. Full contents, not a diff. For EDITS to an existing "
+                        "file prefer edit_file — a whole-file write that drops any "
+                        "existing declaration is refused."),
         "parameters": {"type": "object", "properties": {
             "path": {"type": "string"}, "content": {"type": "string"}},
             "required": ["path", "content"]}}},
+    {"type": "function", "function": {
+        "name": "edit_file",
+        "description": ("Surgical edit of an existing file: replace ONE exact "
+                        "occurrence of old_str with new_str. old_str must match the "
+                        "file byte-for-byte and must be unique — include enough "
+                        "surrounding lines to make it so. To ADD code (e.g. new "
+                        "methods), set old_str to an anchor that exists (such as the "
+                        "last method's closing brace plus the class's closing brace) "
+                        "and new_str to the anchor with your addition inserted. This "
+                        "is the right tool for adding to or changing a file you did "
+                        "not write; it never drops what is already there."),
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "old_str": {"type": "string", "description": "exact text to replace; must be unique in the file"},
+            "new_str": {"type": "string", "description": "replacement text"}},
+            "required": ["path", "old_str", "new_str"]}}},
     {"type": "function", "function": {
         "name": "run_verify",
         "description": ("Run the acceptance suite. Returns pass/fail counts and the "
@@ -2103,6 +2122,83 @@ def _delegate_agentic_impl(
                       f"— {verdict}\nfailing: {fails}\n"
                       + ("ALL GREEN — you are done."
                          if v["ok"] else f"detail:\n{v['output'][-2500:]}"))
+          if name == "edit_file":
+              # Field report 2026-08-19: with write_file as the ONLY write primitive
+              # and the symbol-drop guard in place, "add four methods to a 300-line
+              # file" became a DEADLOCK — every whole-file write dropped symbols
+              # and was refused, zero writes, never green, 52 tool calls. The
+              # guards were individually right; the toolset lacked the one
+              # primitive that makes an additive edit expressible. This is it:
+              # exact-match replace, unique or refused, sandbox-native so it can
+              # never touch the real tree (tokensave's own edit tools write to
+              # the indexed repo, which is exactly what the sandbox prevents).
+              rel = norm(str(args.get("path", "")))
+              if rel not in targets:
+                  return (f"REFUSED: {rel} is not in the files you may edit "
+                          f"({', '.join(targets)}).")
+              if rel in protected:
+                  return f"REFUSED: {rel} is protected and must not be modified."
+              f = (sandbox / rel).resolve()
+              if not str(f).startswith(str(sandbox.resolve())):
+                  return "refused: path escapes the project"
+              if not f.is_file():
+                  return f"not found: {rel} — use write_file to create a new file."
+              old = str(args.get("old_str", "")); new = str(args.get("new_str", ""))
+              if not old:
+                  return "REFUSED: old_str is empty. Give the exact text to replace."
+              cur = f.read_text()
+              n = cur.count(old)
+              if n == 0:
+                  # Show the model what IS there near its best guess so the next
+                  # attempt can match — a bare "not found" teaches nothing.
+                  first_line = old.strip().splitlines()[0] if old.strip() else ""
+                  hint = ""
+                  if first_line:
+                      idx = cur.find(first_line.strip()[:40])
+                      if idx >= 0:
+                          lo = cur.rfind("\n", 0, max(0, idx - 200)) + 1
+                          hi = cur.find("\n", idx + 300)
+                          hint = "\nNearby text in the file:\n" + cur[lo:(hi if hi > 0 else len(cur))][:800]
+                  return (f"REFUSED: old_str not found in {rel} (0 matches). It must match "
+                          f"byte-for-byte — whitespace and indentation included. read_file "
+                          f"and copy the exact text." + hint)
+              if n > 1:
+                  return (f"REFUSED: old_str matches {n} places in {rel}; it must be unique. "
+                          f"Include more surrounding lines so it matches exactly once.")
+              # For a SURGICAL edit, compare DECLARATIONS, not mentions. The
+              # whole-file guard uses "name still appears anywhere" so a rename
+              # or a move into a nested scope does not false-positive; here the
+              # edit is small and local, so a declaration vanishing while its
+              # name lingers in an export list or a call site is exactly the
+              # broken state to refuse (measured: deleting `function b(){...}`
+              # was allowed because `b` survived in module.exports).
+              after = cur.replace(old, new, 1)
+              gone = sorted(_declared_names(cur) - _declared_names(after))
+              if gone:
+                  return (f"REFUSED: that edit would DELETE {len(gone)} declaration(s): "
+                          f"{', '.join(gone[:8])}. Edits may add or change, not remove "
+                          f"declarations the file currently has.")
+              f.write_text(cur.replace(old, new, 1))
+              writes["n"] += 1
+              if _hash_files(sandbox, protected) != guard:
+                  return "REFUSED: that edit touched a protected file; reverted."
+              v = _run_verify(verify_cmd, sandbox, round_timeout)
+              score = (v["passes"], -v["fails"])
+              prev = best["score"]
+              last_write.update(iter=it_ref["it"], path=rel)
+              if score > prev:
+                  best.update(score=score, files=snapshot(), iter=it_ref["it"])
+                  verdict = "BETTER than any previous attempt — keep this direction."
+              elif prev[0] >= 0 and score < prev:
+                  verdict = (f"WORSE than your best ({prev[0]}/{prev[0] - prev[1]}). "
+                             "Reconsider — do not keep patching on top of this.")
+              else:
+                  verdict = "NO CHANGE in score."
+              stalled["n"] = 0 if score > prev else stalled["n"] + 1
+              log.append(f"  edit+verify: {v['passes']}/{v['passes'] + v['fails']}")
+              fails = ", ".join(sorted(v["failing"])[:6]) or "none"
+              return (f"edited {rel} (1 replacement). passes={v['passes']} fails={v['fails']} — {verdict}\n"
+                      f"failing: {fails}\n" + ("ALL GREEN — you are done." if v["ok"] else v["output"][-1500:]))
           if name == "run_verify":
               v = _run_verify(verify_cmd, sandbox, round_timeout)
               score = (v["passes"], -v["fails"])
@@ -2149,10 +2245,11 @@ def _delegate_agentic_impl(
                        f"write tells you what is wrong; then search/read to fix it.")
       if edit_targets:
           parts.append(f"EXISTING files ({', '.join(edit_targets)}): these already have "
-                       f"content that MUST survive. read_file each one FIRST, then write "
-                       f"the whole file back with every existing declaration kept and "
-                       f"your changes in place. A write that drops existing symbols is "
-                       f"refused.")
+                       f"content that MUST survive. read_file each one FIRST, then make "
+                       f"your change with edit_file (exact old_str -> new_str; to ADD "
+                       f"code, anchor on existing text such as the closing braces and "
+                       f"insert your addition). Do NOT rewrite the whole file with "
+                       f"write_file — a write that drops existing symbols is refused.")
       if not parts:
           parts.append("Start by inspecting the current state, then make changes, then verify.")
       opening = "\n".join(parts)
@@ -2221,6 +2318,8 @@ def _delegate_agentic_impl(
                   args = {}
               result = tool_call(name, args)
               _arg = next((str(args[k]) for k in ("path", "query", "symbol", "task") if args.get(k)), "")
+              if name == "edit_file" and args.get("old_str"):
+                  _arg += " ← " + str(args["old_str"]).strip().splitlines()[0][:30] + "…"
               log.append(f"iteration {it}: {name}({_arg[:48]})")
               messages.append({"role": "tool", "tool_call_id": c.get("id", ""),
                                "content": _clean_for_model(result)[:6000]})

@@ -573,6 +573,32 @@ when adding behaviour, the oracle must exercise the NEW behaviour. A
 compile-only oracle is a regression guard, not an acceptance test, and the
 harness now says so instead of reporting a null change as success.
 
+*THE TWO GUARDS WERE A DEADLOCK; THE FIX WAS A MISSING PRIMITIVE (field
+report 2026-08-19, third retest).* With the symbol-drop guard AND the
+zero-writes check both in place, the retest did everything right and could
+not finish: whole-file write -> would drop 21 symbols -> refused -> zero
+writes -> green not accepted -> try again -> whole-file write... 52 tool
+calls, 8 refusals of green, nothing delivered, and the report said so
+plainly (BEST EFFORT, "NO WRITES (nothing was done)"). Each guard was
+correct. Jointly they formed a wall, because the toolset had write_file
+and NO edit primitive: to add four methods to a 300-line file the model had
+to reproduce 300 lines faithfully, which is exactly what it cannot do.
+The fix is `edit_file(path, old_str, new_str)` in the agentic toolset —
+exact-match replace, refused on 0 matches (with nearby text as a hint) or
+>1 (demand more context), refused if it would delete a declaration,
+sandbox-native so it can never touch the real tree (tokensave's own edit
+tools write to the indexed repo, which is the thing the sandbox prevents).
+Reproduced on the exact deadlock: whole-file write refused with all 22
+names, then ONE edit_file anchored on the exports line added the four, 2/2,
+all 22 originals kept. Progression across four fixes: destroyed the file ->
+protected it -> did nothing and claimed success -> did nothing and said so
+-> does the work. Each step removed a way to be silently wrong; the last
+added the capability the others had been guarding an empty room for.
+Prompt for existing targets now says: read first, then edit_file; do not
+rewrite whole files. A rename via edit_file is refused (it deletes a
+declaration) — that is the conservative call, and renames are scattered-
+edit work the doctrine already routes elsewhere.
+
 *REGENERATE, DO NOT REPAIR (measured 2026-08-13, head to head).* Given a
 file with three injected defects and a 15-test oracle, `delegate_verified`
 (regenerates the whole file from the spec, best-of-3) scored 15/15 in 80s;
