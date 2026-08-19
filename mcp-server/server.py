@@ -1833,14 +1833,14 @@ def _agent_tokensave(name: str, args: dict, root: Path) -> str:
 
 
 def _call_worker_tools(messages: list, model: str, max_tokens: int,
-                       reasoning: str = "low") -> dict:
+                       reasoning: str = "low", temperature: float = 0.0) -> dict:
     """Non-streaming tool-calling turn. Returns the assistant message dict."""
     headers = {"Authorization": f"Bearer {API_KEY}"}
     with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=TIMEOUT,
                                             write=30.0, pool=10.0)) as client:
         payload = {"model": _resolve_model(client, headers, model),
                    "messages": messages, "tools": _AGENT_TOOLS,
-                   "max_tokens": max_tokens, "temperature": 0}
+                   "max_tokens": max_tokens, "temperature": temperature}
         # Without this the model runs at its own default — xhigh thinking on
         # EVERY tool turn for qwen3.8, which is the runaway configuration.
         # "none" is structural off; "low" keeps a little deliberation out of
@@ -1863,6 +1863,7 @@ def _delegate_agentic_impl(
     samples: int = 3,
     max_tokens: int = 24000,
     reasoning: str = "low",
+    write_first: bool = True,
     ctx=None,
     round_timeout: float = 180.0,
     worker_model: str = "",
@@ -1935,6 +1936,14 @@ def _delegate_agentic_impl(
       log: list[str] = []
       best = {"score": (-1, 0), "files": {}, "iter": 0}
       stalled = {"n": 0}
+      # Field report 2026-08-18: the model wrote the source file (232/232), then
+      # the TEST file (0/1 — it did not compile). The ratchet correctly kept the
+      # 232 round as best, and the loop reported ALL GREEN and delivered
+      # best.files — a state that PREDATED a target file the model had since
+      # written. Green was true of a round that no longer existed. Track the
+      # last write so the report can say when delivery is not the final state.
+      last_write = {"iter": 0, "path": ""}
+      it_ref = {"it": 0}
 
       def snapshot() -> dict:
           return {t: (sandbox / t).read_text() for t in targets if (sandbox / t).is_file()}
@@ -1989,8 +1998,9 @@ def _delegate_agentic_impl(
               v = _run_verify(verify_cmd, sandbox, round_timeout)
               score = (v["passes"], -v["fails"])
               prev = best["score"]
+              last_write.update(iter=it_ref["it"], path=rel)
               if score > prev:
-                  best.update(score=score, files=snapshot())
+                  best.update(score=score, files=snapshot(), iter=it_ref["it"])
                   verdict = "BETTER than any previous attempt — keep this direction."
               elif prev[0] >= 0 and score < prev:
                   verdict = (f"WORSE than your best ({prev[0]}/{prev[0] - prev[1]}). "
@@ -2032,9 +2042,26 @@ def _delegate_agentic_impl(
                 "vs received, which usually names the real cause.\n"
                 "Prefer search_symbols / read_symbol over reading whole files. Never modify "
                 "test files. Stop as soon as the suite is fully green.")
+      # WRITE FIRST. Field report 2026-08-18 on a real repo: three runs under
+      # the old "inspect first, then change" instruction read for EVERY
+      # iteration and never wrote — 24, 36 and 36 tool calls, zero writes,
+      # zero deliverable. One change, "your first action MUST be write_file",
+      # went green in 4 tool calls. A rough draft plus a compiler error is a
+      # better starting point than perfect knowledge and no file: the forced
+      # verify after each write gives the model real feedback to steer by,
+      # where reading gives it only more to read. Discovery still happens —
+      # after the first write, and pointed at concrete failures.
+      if write_first:
+          opening = ("Your FIRST action must be write_file: write a complete first "
+                     "draft of every file you may edit, from what the goal tells "
+                     "you, BEFORE reading anything. The verify that runs after the "
+                     "write will tell you exactly what is wrong; then use the search "
+                     "and read tools to fix it. Do not read first.")
+      else:
+          opening = "Start by inspecting the current state, then make changes, then verify."
       user = (f"## GOAL\n{goal}\n\n## FILES YOU MAY EDIT\n{', '.join(targets)}\n"
               f"\n## ORACLE\nThe command `{verify_cmd}` must pass completely.\n"
-              "Start by inspecting the current state, then make changes, then verify.")
+              + opening)
       messages = [{"role": "system", "content": system},
                   {"role": "user", "content": user}]
 
@@ -2042,10 +2069,17 @@ def _delegate_agentic_impl(
       green = False
       nudged = False
       for it in range(1, max_iterations + 1):
+          it_ref["it"] = it
           _beat(ctx, f"sample {sample}: iteration {it}/{max_iterations}",
                 (sample - 1) * max_iterations + it, max(1, samples) * max_iterations)
           try:
-              msg = _call_worker_tools(messages, worker_model, max_tokens, reasoning)
+              # Sample 1 greedy (reproducible anchor); later samples at 0.7 so
+              # best-of-N can actually select. Field report 2026-08-18: at a
+              # fixed temperature 0, samples=3 produced three BYTE-IDENTICAL
+              # traces — same 36 calls, same order — tripling the cost for zero
+              # diversity. Same convention as the benchmark harnesses.
+              msg = _call_worker_tools(messages, worker_model, max_tokens, reasoning,
+                                       temperature=0.0 if sample == 1 else 0.7)
           except (httpx.HTTPError, KeyError, json.JSONDecodeError) as e:
               log.append(f"iteration {it}: worker unavailable ({type(e).__name__})")
               break
@@ -2079,6 +2113,28 @@ def _delegate_agentic_impl(
               messages.append({"role": "tool", "tool_call_id": c.get("id", ""),
                                "content": _clean_for_model(result)[:6000]})
           if best["score"][0] >= 0 and best["score"][1] == 0:
+              # GREEN MUST BE TRUE OF THE CURRENT STATE, not of the best round.
+              # Field report 2026-08-18: the model wrote the source (green) and
+              # a broken test file in the SAME iteration; best held the green
+              # score, the loop declared ALL GREEN and delivered the broken
+              # test. Iteration bookkeeping cannot see that — both writes share
+              # an iteration. So re-verify the sandbox AS IT STANDS before
+              # accepting; if a later write regressed it, say so and continue.
+              cur = _run_verify(verify_cmd, sandbox, round_timeout)
+              if not cur["ok"]:
+                  messages.append({"role": "user", "content": (
+                      f"The suite was green after an earlier write, but it is NOT "
+                      f"green now ({cur['passes']} passing, {cur['fails']} failing) "
+                      f"— your later write to {last_write['path']} regressed it. "
+                      f"Fix {last_write['path']} so the whole suite passes with "
+                      f"every file you wrote in place.\n" + cur["output"][-1200:])})
+                  log.append(f"iteration {it}: best round was green but CURRENT "
+                             f"state is {cur['passes']}/{cur['passes']+cur['fails']} "
+                             f"after {last_write['path']} — not accepting")
+                  best.update(score=(cur["passes"], -cur["fails"]), files=snapshot(),
+                              iter=it_ref["it"])   # deliver the TRUE current state
+                  continue
+              best.update(files=snapshot(), iter=it_ref["it"])  # deliver current, verified-green files
               green = True
               break
           # Measured 2026-08-13: on a defect it cannot solve, every sample
@@ -2098,6 +2154,11 @@ def _delegate_agentic_impl(
       rounds.extend("    " + ln for ln in log)
       if _hash_files(sandbox, protected) != guard:
           overall["protected_changed"] = True
+      if last_write["iter"] > best["iter"]:
+          log.append(f"DELIVERY NOTE: files below are from iteration {best['iter']} "
+                     f"(the best-scoring round). {last_write['path']} was written "
+                     f"later at iteration {last_write['iter']} and scored worse; it "
+                     f"is NOT in the delivered set. Inspect the sandbox for it.")
       if best["score"] > overall["score"]:
           overall.update(score=best["score"], files=best["files"], sandbox=sandbox)
       return green
@@ -2160,6 +2221,7 @@ async def delegate_agentic(
     reasoning: str = "low",
     round_timeout: float = 180.0,
     worker_model: str = "",
+    write_first: bool = True,
     ctx: Context = None,
 ) -> str:
     import anyio
@@ -2168,7 +2230,8 @@ async def delegate_agentic(
             goal=goal, workdir=workdir, target_files=target_files,
             verify_cmd=verify_cmd, protect=protect, max_iterations=max_iterations,
             samples=samples, max_tokens=max_tokens, reasoning=reasoning,
-            round_timeout=round_timeout, worker_model=worker_model, ctx=ctx))
+            round_timeout=round_timeout, worker_model=worker_model,
+            write_first=write_first, ctx=ctx))
 
 
 @mcp.tool()

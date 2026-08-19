@@ -486,6 +486,41 @@ and best-of-N. If naming them means reading the tree yourself, that IS the
 Sonnet-shaped work, and delegate_agentic now does it locally. n=1 vs n=3 on
 a small task; the outbox job is the real measurement.
 
+*THE OUTBOX RUN (2026-08-18) — WRITE FIRST, AND GREEN MEANS THE CURRENT
+STATE.* First real job on the agentic loop, a Swift outbox queue in the
+shared package. Three findings, all fixed in server.py that day:
+- WRITE BEFORE YOU READ. Three runs under the old "inspect first" opening
+  read for EVERY iteration and never wrote — 24, 36 and 36 tool calls, zero
+  writes, nothing delivered. One instruction ("your FIRST action must be
+  write_file, do not read first") went green in 4 tool calls and 349s. A
+  rough draft plus a compiler error beats perfect knowledge and no file:
+  the forced verify after each write gives the model something concrete to
+  steer by. `write_first=True` is now the default; discovery still happens,
+  after the first write and pointed at real failures.
+- ALL GREEN WAS TRUE OF A ROUND THAT NO LONGER EXISTED. The model wrote the
+  source (232/232) then the test file (0/1 — a model initialiser resolved to
+  the Decodable init) in the same iteration; the ratchet kept the 232 round
+  as best, reported green, and delivered a broken test. The loop now
+  RE-VERIFIES THE SANDBOX AS IT STANDS before accepting green — a later
+  write that regressed it is reported ("best round was green but CURRENT
+  state is 1/2 — not accepting"), the model is told to fix that file, and
+  the delivered set is the verified current state. Reproduced with a
+  scripted worker before and after; the fix delivers the fixed file.
+- samples=3 BOUGHT NOTHING: three byte-identical 36-call traces, because
+  the agent loop hardcoded temperature 0. Sample 1 is now greedy (a
+  reproducible anchor) and later samples run at 0.7 so best-of-N can select.
+- AND THE SPEC WAS UNSATISFIABLE FIRST. "Drop entries older than the
+  cutoff the prior art uses — do not invent one": there is no such rule;
+  a retention module holds only isNonRetryable. It searched under eleven
+  names and correctly refused to fabricate a number — implementing the
+  impossible faithfully instead of pushing back, exactly as the shaping
+  rules warn. Two of the three "failed" runs were this. Read the spec for
+  satisfiability before blaming the loop.
+- One real defect survived a green oracle: handleFailure took a
+  non-optional status, so "no reply at all" — the common offline case —
+  was inexpressible. Fixed by review, with a test. 241 green. The review
+  discipline does not go away because the loop is local.
+
 *REGENERATE, DO NOT REPAIR (measured 2026-08-13, head to head).* Given a
 file with three injected defects and a 15-test oracle, `delegate_verified`
 (regenerates the whole file from the spec, best-of-3) scored 15/15 in 80s;
