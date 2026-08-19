@@ -258,6 +258,77 @@ That covers most non-UI work. Screens are the one thing I still send to a cloud
 model, and not for quality reasons: it can run the application and look at it,
 which no local tier here can do.
 
+## Performance, measured
+
+All figures from my setup: M1 Max 64 GB, Qwen3.8-27B MLX 8-bit in LM Studio,
+against a production TypeScript/Kotlin/Swift monorepo.
+
+### Speed
+
+The model runs at **~10.7 tok/s decode** and **~75 tok/s prefill**. Prefill is
+the one to watch on a dense model — a 10k-token prompt costs about two minutes
+before the first output token, which is why the doctrine pushes you to keep
+delegation prompts tight.
+
+Wall clock per call, from 150 real runs:
+
+| tool | median | p90 | what drives it |
+|---|---|---|---|
+| `delegate_task` | **77s** | 578s | output length; one round trip |
+| `delegate_verified` | **157s** | 380s | samples × (generate + test run) |
+| `delegate_agentic` | **349s** | 1364s | iterations — half of them reading |
+| `ask_worker` | **73s** | 151s | bundle size (prefill-bound) |
+
+A typical `delegate_verified` job — a module plus tests, three samples, scored
+against a real suite — lands in **three to six minutes**. The agentic loop
+costs roughly **2× the verified loop** for the same task, because it is doing
+the context-gathering you would otherwise do yourself.
+
+Those runs total **12.3 hours of local compute**. All of it free, and none of
+it spent on the frontier tier.
+
+### Effectiveness
+
+Concrete outcomes on real tasks, not benchmarks:
+
+| task | tool | result |
+|---|---|---|
+| Kotlin → Swift port of a retry-policy module | `delegate_verified` | clean first pass, 228 tests green, every doc comment carried across |
+| Kotlin → Swift port of a coverage calculator | `delegate_verified` | clean, 232 green |
+| Offline outbox queue (new module + tests) | `delegate_agentic` | green, then needed one compile fix and one design correction on review → 241 green |
+| Add four endpoints to a 22-method service + repository | `delegate_agentic` + `edit_file` | 20 tool calls, two surgical edits, all 21 existing endpoints intact, clean build; code identical to the hand-written version |
+| 30-test logic module from spec | `delegate_verified` | 30/30 |
+
+The single most useful number: on that 30-test module, **six single-shot
+attempts with identical prompts scored 0, 0, 3, 4, 24, 29**. The same task under
+the verified loop scores **30/30**. The loop is not a refinement — it is the
+thing that makes a local model usable at all.
+
+### What it does not do well
+
+- **Doc comments.** The consistent gap. On the endpoint task the generated code
+  was identical to the hand-written version except it had dropped the comment
+  explaining the one non-obvious thing about those methods. Where comments carry
+  reasoning, read them.
+- **Design judgement a green oracle cannot see.** The outbox queue compiled,
+  passed, and modelled "no reply at all" as impossible — the common offline
+  case. A human caught it.
+- **UI.** Not a quality problem: nothing here can run the application and look
+  at it.
+
+### Read these numbers carefully
+
+One machine, one codebase, roughly ten substantial tasks. The per-call success
+rates in my logs (66% for `delegate_verified`, 40% for `delegate_agentic`) are
+**not** a measure of this build — they span a week in which the harness itself
+was being fixed, and a large share of those failures were a blind test-runner
+parser, a stale build cache, and a destructive-write bug, all since closed. The
+task outcomes above are the honest signal; the aggregate rates are archaeology.
+
+Expect to spend your first hour on the setup and your second on writing an
+oracle that actually fails before the work starts. After that it is a tool you
+hand a spec to and review the output of, like any other contributor.
+
 ---
 
 Code and doctrine: **github.com/johnsoanes/worker-delegate**
