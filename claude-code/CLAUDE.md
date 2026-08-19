@@ -598,6 +598,24 @@ Prompt for existing targets now says: read first, then edit_file; do not
 rewrite whole files. A rename via edit_file is refused (it deletes a
 declaration) — that is the conservative call, and renames are scattered-
 edit work the doctrine already routes elsewhere.
+THE RETEST WITH edit_file IN THE TOOLSET (same day, identical call): 20
+tool calls, two surgical edits at iteration 9, both files fully intact —
+21 original endpoints plus the four new, 29 repository methods, BUILD
+SUCCEEDED, verified independently. Against the hand-written commit the code
+was IDENTICAL; what it dropped was the `// MARK:` header and both doc
+comments — including the one load-bearing fact about those four methods ("a
+real delete, unlike a symptom's ... a milestone is a note about her life
+rather than a column in the record"), sitting three methods below a
+soft-delete that looks the same. Correct structure, thinner reasoning — the
+same shape every port has shown. The reviewer kept the committed version for
+that reason, and that is the right call: WHERE COMMENTS ARE LOAD-BEARING,
+THE COMMENTS ARE THE REVIEW ITEM. Not a harness gap to chase; the loop's
+job is correctness and the review's job is what a green oracle cannot see.
+Tally across seven runs: new files from named context 3/3 faithful with
+comments preserved (delegate_verified); edits to existing files now work
+non-destructively with discovered context (delegate_agentic + edit_file);
+doc comments and design gaps still need eyes. That is enough to take most
+non-screen work. Screens stay with Sonnet — it can run the app and look.
 
 *REGENERATE, DO NOT REPAIR (measured 2026-08-13, head to head).* Given a
 file with three injected defects and a 15-test oracle, `delegate_verified`
