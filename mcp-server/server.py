@@ -1511,6 +1511,13 @@ def _delegate_verified_impl(
 
     start = time.time()
     samples_seen: list = []
+    # BASELINE: score the untouched sandbox before any draft. If it is already
+    # green, every sample "passes" and best-of-N is selecting between identical
+    # nothings — the ratchet is inert and the report would read as a result.
+    # Same class as the 2026-08-19 agentic finding (null change satisfied the
+    # oracle); the verified loop is exposed to it identically.
+    _base = _run_verify(verify_cmd, sandbox, round_timeout)
+    oracle_already_green = bool(_base["ok"])
     for i in range(max(1, samples)):                          # ---- Phase A
         _beat(ctx, f"sample {i + 1}/{max(1, samples)}", i, max(1, samples) + max_revisions)
         r = attempt(f"sample {i + 1}", base_prompt)
@@ -1539,6 +1546,12 @@ def _delegate_verified_impl(
                     l for l in best["output"].splitlines()
                     if _BUILD_DIED_RE.search(l))[:600]
                 + "\n\nsandbox kept for inspection: " + str(sandbox))
+    if oracle_already_green:
+        log.insert(0, "WARNING: verify_cmd was ALREADY GREEN on the untouched tree — "
+                      "every draft can only tie it. Best-of-N and the ratchet have "
+                      "nothing to select on, and 'ALL GREEN' here means 'did not "
+                      "break anything', not 'did the task'. Give the loop an oracle "
+                      "that FAILS until the goal is met.")
     if not best.get("parsed", True):
         # Field report 2026-08-18 (Swift/XCTest): the scorer had no rule for
         # the runner, every sample scored the binary 0/1 fallback, three
@@ -1972,6 +1985,19 @@ def _delegate_agentic_impl(
       log: list[str] = []
       best = {"score": (-1, 0), "files": {}, "iter": 0}
       stalled = {"n": 0}
+      # BASELINE BEFORE ANY WORK. Field report 2026-08-19: told to add four
+      # methods, the model read, searched, ran verify on the UNTOUCHED tree —
+      # green, because "the app must build" cannot fail on an unmodified tree
+      # — and stopped, reporting ALL GREEN 1/1 with zero writes. The null
+      # change satisfied the oracle. So: score the untouched sandbox first.
+      # If it is already green, the oracle cannot distinguish work from no
+      # work and the run cannot succeed BY CONSTRUCTION — say so now, not
+      # after 40 minutes. If it is not green, its score is the floor a
+      # result must beat.
+      base = _run_verify(verify_cmd, sandbox, round_timeout)
+      baseline = (base["passes"], -base["fails"])
+      writes = {"n": 0}
+      stop_nudged = {"n": 0}
       # Field report 2026-08-18: the model wrote the source file (232/232), then
       # the TEST file (0/1 — it did not compile). The ratchet correctly kept the
       # 232 round as best, and the loop reported ALL GREEN and delivered
@@ -2044,6 +2070,7 @@ def _delegate_agentic_impl(
                               f"Nothing was written.")
               f.parent.mkdir(parents=True, exist_ok=True)
               f.write_text(new_content)
+              writes["n"] += 1
               if _hash_files(sandbox, protected) != guard:
                   return "REFUSED: that write touched a protected file; reverted."
               # FORCED VERIFICATION. Measured 2026-08-13: left to its own
@@ -2167,6 +2194,21 @@ def _delegate_agentic_impl(
                                    "That reply was not a valid tool call. Emit a "
                                    "single well-formed tool call and nothing else."})
                   continue
+              # A no-tool reply is only a legitimate stop when the run is
+              # ALREADY accepted (green, with writes). Field report 2026-08-19:
+              # after being told "green with zero writes is not done", the
+              # model replied "All green — done" and the loop obligingly ended
+              # with nothing written. Send it back once with the reason; a
+              # second unprompted stop is a real stop.
+              if writes["n"] == 0 and not stop_nudged["n"]:
+                  stop_nudged["n"] = 1
+                  messages.append({"role": "user", "content": (
+                      "You stopped, but you have not written any file. The goal "
+                      "requires changes to " + ", ".join(targets) + ". Make them "
+                      "with write_file now, then verify. Do not stop until you "
+                      "have written and the suite is green.")})
+                  log.append(f"iteration {it}: stopped with ZERO writes — sent back")
+                  continue
               log.append(f"iteration {it}: stopped without a tool call "
                          f"({content[:80]!r})")
               break
@@ -2204,6 +2246,18 @@ def _delegate_agentic_impl(
                   best.update(score=(cur["passes"], -cur["fails"]), files=snapshot(),
                               iter=it_ref["it"])   # deliver the TRUE current state
                   continue
+              if writes["n"] == 0:
+                  # Green with NOTHING written = the untouched tree was already
+                  # green. That is "no work done", not success. Tell the model
+                  # plainly and keep going.
+                  messages.append({"role": "user", "content": (
+                      "The suite is green, but you have not written any file yet — "
+                      "the tree was already green before you started, so this "
+                      "proves nothing about the goal. Do the work: write_file the "
+                      "changes the goal asks for, then verify.")})
+                  log.append(f"iteration {it}: green with ZERO writes — the "
+                             f"untouched tree already passed; not accepting")
+                  continue
               best.update(files=snapshot(), iter=it_ref["it"])  # deliver current, verified-green files
               green = True
               break
@@ -2219,8 +2273,14 @@ def _delegate_agentic_impl(
       for rel, content in best["files"].items():        # restore best state
           (sandbox / rel).write_text(content)
       p_, nf_ = best["score"] if best["score"][0] >= 0 else (0, 0)
+      tag = " GREEN" if green else ""
+      if writes["n"] == 0:
+          tag += " — NO WRITES (nothing was done)"
+      elif best["score"] == baseline and base["ok"]:
+          tag += (" — SCORE UNCHANGED FROM BASELINE: the oracle was already green "
+                  "on the untouched tree and cannot tell work from no work")
       rounds.append(f"sample {sample}: {p_}/{p_ - nf_} "
-                    f"after {len(log)} tool calls" + (" GREEN" if green else ""))
+                    f"after {len(log)} tool calls, {writes['n']} write(s)" + tag)
       rounds.extend("    " + ln for ln in log)
       if _hash_files(sandbox, protected) != guard:
           overall["protected_changed"] = True
@@ -2235,6 +2295,11 @@ def _delegate_agentic_impl(
 
     start = time.time()
     any_green = False
+    # Probe the untouched tree ONCE up front so the report can lead with it.
+    _probe_sb = _make_sandbox(root)
+    _probe = _run_verify(verify_cmd, _probe_sb, round_timeout)
+    shutil.rmtree(_probe_sb.parent, ignore_errors=True)
+    oracle_already_green = bool(_probe["ok"])
     for smp in range(1, max(1, samples) + 1):
         if one_run(smp):                 # green is terminal — stop sampling
             any_green = True
@@ -2254,6 +2319,14 @@ def _delegate_agentic_impl(
     head = (f"{'ALL GREEN' if green else 'BEST EFFORT'}: "
             f"{passes}/{passes - negfails} across {len(rounds and [r for r in rounds if r.startswith('sample')])} samples, "
             f"{time.time() - start:.0f}s")
+    if oracle_already_green:
+        head += ("\n\nWARNING: verify_cmd was ALREADY GREEN on the untouched tree. "
+                 "This oracle cannot distinguish work from no work — it only "
+                 "detects breakage. A green result here means 'did not break "
+                 "anything', not 'did the task'. Read the trace for write "
+                 "counts and inspect the delivered files; better, give the loop "
+                 "an oracle that FAILS until the goal is met (a test that "
+                 "exercises the new behaviour).")
     body = [head, "", "TRACE", *log, "",
             f"protected files: {'CHANGED — INVESTIGATE' if overall['protected_changed'] else 'unchanged'}",
             f"sandbox (inspect/diff here): {sandbox}", "",

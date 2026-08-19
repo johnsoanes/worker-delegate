@@ -547,6 +547,32 @@ bounded context, weak at surgical edits to large existing files — exactly
 what SHAPE FIRST already says. The guard makes the weak case fail loudly
 instead of shipping a deletion.
 
+*THE NULL CHANGE SATISFIED THE ORACLE (field report 2026-08-19, the retest
+of the deletion case).* With the symbol-drop guard in place the retest read
+first and returned every file intact — and did NOTHING: zero writes, files
+byte-identical, "ALL GREEN 1/1". The trace: search, read, run_verify, green,
+stop. "The app must build" cannot fail on an unmodified tree, so it was never
+a gate for ADDING anything — it only detects breakage. Progression across
+the three fixes: destroyed the file -> protected the file -> protected the
+file and did nothing. The last gap is a check, not a behaviour, and it is
+now three checks in server.py:
+- BASELINE FIRST. Both loops score the untouched sandbox before any draft.
+  If it is already green the report LEADS with a warning: this oracle
+  cannot tell work from no work; green means "did not break anything", not
+  "did the task"; give the loop an oracle that FAILS until the goal is met.
+- ZERO WRITES IS NOT GREEN. The agentic loop refuses to accept green when
+  no target has been written and tells the model why; the per-sample line
+  carries the write count and "NO WRITES (nothing was done)".
+- A STOP WITH ZERO WRITES IS SENT BACK ONCE. After the refusal the model
+  said "All green — done" and the loop obligingly ended; a no-tool reply is
+  now only a legitimate stop when the run is accepted.
+Reproduced with a scripted worker on the exact trace: refused, sent back,
+wrote, green with 1 write, delivered file correct — and the head still
+warns that the oracle was already green, because it was. THE CALLER'S HALF:
+when adding behaviour, the oracle must exercise the NEW behaviour. A
+compile-only oracle is a regression guard, not an acceptance test, and the
+harness now says so instead of reporting a null change as success.
+
 *REGENERATE, DO NOT REPAIR (measured 2026-08-13, head to head).* Given a
 file with three injected defects and a 15-test oracle, `delegate_verified`
 (regenerates the whole file from the spec, best-of-3) scored 15/15 in 80s;
