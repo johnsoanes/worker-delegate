@@ -687,6 +687,44 @@ def _resolve_model(client: httpx.Client, headers: dict, want: str = "") -> str:
 _REASONING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh")
 
 
+# Levels at which the model legitimately spends a large share of the shared
+# budget deliberating. Field report 2026-08-20: complex tasks cost LESS total
+# context at xhigh than at low, because fewer mistakes means fewer revision
+# round trips. That economy is per-TASK. The risk it trades against is
+# per-CALL: reasoning and output share max_tokens, so a deliberative level on
+# a tight budget can spend the whole thing thinking and return NOTHING.
+_DELIBERATIVE = ("high", "xhigh")
+# Floor that leaves the 0.6 reasoning cap room to fire AND the answer room to
+# land: at 24000 the cap sits at 14400, leaving 9600 for output.
+DELIBERATIVE_MIN_TOKENS = int(
+    os.environ.get("WORKER_DELIBERATIVE_MIN_TOKENS", "24000"))
+
+
+def _headroom(level: str, max_tokens: int) -> tuple[int, str]:
+    """Give a deliberative level room to think AND still answer.
+
+    Returns (max_tokens, note). Raising the budget is the fix; refusing is
+    not, because a caller who passed xhigh did so on purpose. When the context
+    window cannot house the floor, say so rather than silently under-budgeting
+    — an empty completion at twice the wall clock is the failure this exists
+    to prevent, and it looks exactly like a model fault when it happens.
+    """
+    if level not in _DELIBERATIVE or max_tokens >= DELIBERATIVE_MIN_TOKENS:
+        return max_tokens, ""
+    room = CTX_TOKENS - MAX_PROMPT_TOKENS
+    target = min(DELIBERATIVE_MIN_TOKENS, room)
+    if target <= max_tokens:
+        return max_tokens, (
+            f"HEADROOM: reasoning={level} wants max_tokens >= "
+            f"{DELIBERATIVE_MIN_TOKENS}, but WORKER_CTX_TOKENS={CTX_TOKENS} "
+            f"leaves only {room} after the prompt guard. Raise "
+            f"WORKER_CTX_TOKENS to match the loaded context length, or use "
+            f"reasoning=low.")
+    return target, (
+        f"HEADROOM: max_tokens {max_tokens} -> {target} for reasoning={level} "
+        f"(reasoning and output share one budget).")
+
+
 def _reasoning_level(thinking, reasoning: str = "") -> str:
     """Resolve the two ways callers express deliberation into one
     reasoning_effort value. `reasoning` (a level name) wins when given;
@@ -708,6 +746,13 @@ def _call_worker(messages: list[dict], max_tokens: int = 16384,
     while the total budget is enforced by wall clock — on expiry the partial
     output is returned for salvage instead of raising."""
     headers = {"Authorization": f"Bearer {API_KEY}"}
+    level = _reasoning_level(thinking, reasoning)
+    # Resolve the budget BEFORE the payload is built: a deliberative level on
+    # the default max_tokens is the empty-completion trap, and it must be
+    # fixed here rather than at each of the six call sites.
+    max_tokens, headroom_note = _headroom(level, max_tokens)
+    if headroom_note:
+        _log({"event": "headroom", "level": level, "note": headroom_note})
     payload = {
         "messages": messages,
         "max_tokens": max_tokens,
@@ -715,7 +760,6 @@ def _call_worker(messages: list[dict], max_tokens: int = 16384,
     }
     if TEMPERATURE is not None:
         payload["temperature"] = float(TEMPERATURE)
-    level = _reasoning_level(thinking, reasoning)
     if level:
         # LM Studio forwards reasoning_effort to the chat template (verified
         # 2026-08-18: a bogus value 400s; "none" yields 0 reasoning chars).
@@ -816,6 +860,7 @@ def delegate_task(
     worker_model: str = "",
     max_tokens: int = 16384,
     thinking: bool = True,
+    reasoning: str = "low",
     context_files: str = "",
     workdir: str = "",
 ) -> str:
@@ -836,9 +881,32 @@ def delegate_task(
             NOT source: the comment-parity check will not expect its comments
             in the output. Put exemplars here, never in file_context.
         max_tokens: Response budget incl. reasoning tokens (default 16384).
-        thinking: False throttles the reasoning phase (~2.5x faster, frees
-            the budget for output). Use False for mechanical work — ports,
-            conversions, boilerplate; keep True for anything needing design.
+        thinking: legacy boolean, superseded by `reasoning`. False maps to
+            reasoning_effort "none"; True defers to the model's own default.
+            Pass `reasoning` instead — it is explicit, and the default here
+            no longer depends on what the template happens to prefer.
+        reasoning: deliberation level — "none" | "minimal" | "low" |
+            "medium" | "high" | "xhigh". Sent as reasoning_effort, which LM
+            Studio forwards to the chat template.
+            ROUTE BY TASK COMPLEXITY, not by cost intuition:
+              "low"   — the default, and correct for SIMPLE work: one
+                        function to a clear spec, a port, boilerplate, a
+                        mechanical refactor, anything the oracle fully pins.
+              "xhigh" — for COMPLEX work: multi-file reasoning, a subtle
+                        invariant, an algorithm with real edge cases,
+                        anything where a wrong first attempt costs a
+                        revision round.
+            xhigh spends more tokens per CALL and fewer across the TASK on
+            hard work, because the model makes fewer mistakes and needs less
+            self-review (field report 2026-08-20). It is still not the safe
+            default: reasoning and output share max_tokens, so a
+            deliberative level on a tight budget can spend the whole thing
+            thinking and return an EMPTY completion. The server raises
+            max_tokens to DELIBERATIVE_MIN_TOKENS when you ask for
+            high/xhigh, and says so when the context window cannot house it.
+            "none" is structural off (the template prefills a closed
+            <think></think>). Avoid it for artifacts — the deliberation
+            moves INTO the code as abandoned attempts left executing.
         context_files: COMMA-SEPARATED STRING of repo-relative paths, e.g.
             "src/a.kt,src/b.kt" — NOT a JSON array. Read off disk relative
             to `workdir` (or the server cwd) and appended to file_context, so
@@ -907,6 +975,7 @@ def delegate_task(
             max_tokens=max_tokens,
             model=worker_model,
             thinking=thinking,
+            reasoning=reasoning,
         )
         if file_context:
             out += _comment_parity(
@@ -937,6 +1006,7 @@ def revise_task(
     worker_model: str = "",
     max_tokens: int = 16384,
     thinking: bool = False,
+    reasoning: str = "",
 ) -> str:
     """Bounce mechanical verifier failures (compiler, tests, linter) back to
     the worker to fix its own errors. Use this INSTEAD of hand-fixing compile
@@ -949,6 +1019,12 @@ def revise_task(
         verifier_errors: compiler/test/linter output, verbatim and untrimmed.
         instructions: optional constraints (e.g. which fix to prefer).
         thinking: default False — fixing named errors is mechanical.
+        reasoning: default "" (defers to `thinking`, i.e. off). ESCALATE ON
+            THE BOUNCE: if the first attempt ran at "low" and produced
+            errors you are now sending back, retrying at the same level
+            tends to reproduce the same mistake. Pass "xhigh" on the second
+            bounce of anything non-trivial — the doctrine's two-bounce limit
+            is cheaper to spend on a harder think than on a repeat.
 
     Returns:
         Corrected unified diff against current_files. Re-run the verifier
@@ -979,6 +1055,7 @@ def revise_task(
             max_tokens=max_tokens,
             model=worker_model,
             thinking=thinking,
+            reasoning=reasoning,
         )
         # Invented-comment check only: a fix diff legitimately omits most of
         # the file's comments, so the dropped side would be pure noise here.
@@ -1037,6 +1114,7 @@ def ask_worker(
     extra_context: str = "",
     max_tokens: int = 3000,
     thinking: bool = False,
+    reasoning: str = "",
 ) -> str:
     """The reading tier: ask the free local worker questions about a code
     bundle instead of reading the files yourself. Use for semantic synthesis
@@ -1058,6 +1136,12 @@ def ask_worker(
             not invalidate the stable bundle prefix — goes after the bundle.
         thinking: default False — factual reading wants speed. Set True for
             genuinely analytical questions.
+        reasoning: default "" (defers to `thinking`, i.e. off) — this is the
+            READING tier, and the simple/complex routing that governs the
+            delegation tools does not apply to retrieval. Reach for "xhigh"
+            only when the question is genuine synthesis over the whole
+            bundle (an invariant nobody wrote down, a data flow crossing
+            several files), never to make a lookup more thorough.
 
     Returns:
         Answers citing file names, or NOT IN BUNDLE where the bundle has no
@@ -1088,6 +1172,7 @@ def ask_worker(
              {"role": "user", "content": user_msg}],
             max_tokens=max_tokens,
             thinking=thinking,
+            reasoning=reasoning,
         )
         if bundle:
             out += _unverified_quotes(
@@ -1374,15 +1459,28 @@ def _delegate_verified_impl(
             screens and general coding alike.
         samples: independent first drafts (default 3). One run is a draw, not
             a measurement — same spec, same model has scored 14/30 and 23/30.
-        reasoning: deliberation level for every worker call in the loop:
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
-            (default "low"). Sent as reasoning_effort, which LM Studio
-            forwards to the chat template. "none" is structural off; it
-            produced 30/30 on the adherence oracle but with three abandoned
-            attempts left executing in the file — the deliberation happened
-            in the artifact instead. "low" is the default so a little
-            sanctioned thinking keeps it out of the code; measure before
-            changing it.
+        reasoning: deliberation level — "none" | "minimal" | "low" |
+            "medium" | "high" | "xhigh". Sent as reasoning_effort, which LM
+            Studio forwards to the chat template.
+            ROUTE BY TASK COMPLEXITY, not by cost intuition:
+              "low"   — the default, and correct for SIMPLE work: one
+                        function to a clear spec, a port, boilerplate, a
+                        mechanical refactor, anything the oracle fully pins.
+              "xhigh" — for COMPLEX work: multi-file reasoning, a subtle
+                        invariant, an algorithm with real edge cases,
+                        anything where a wrong first attempt costs a
+                        revision round.
+            xhigh spends more tokens per CALL and fewer across the TASK on
+            hard work, because the model makes fewer mistakes and needs less
+            self-review (field report 2026-08-20). It is still not the safe
+            default: reasoning and output share max_tokens, so a
+            deliberative level on a tight budget can spend the whole thing
+            thinking and return an EMPTY completion. The server raises
+            max_tokens to DELIBERATIVE_MIN_TOKENS when you ask for
+            high/xhigh, and says so when the context window cannot house it.
+            "none" is structural off (the template prefills a closed
+            <think></think>). Avoid it for artifacts — the deliberation
+            moves INTO the code as abandoned attempts left executing.
         lint: run the built-in defect-class linter on every draft (default
             True). It is a GATE, not a score: a hit makes the round red, so
             best-of-N selects for drafts that pass tests AND lint. Catches

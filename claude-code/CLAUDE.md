@@ -373,18 +373,38 @@ elsewhere.
   the chat template (`none` | `minimal` | `low` | `medium` | `high` | `xhigh`;
   a bogus value 400s, which is how you know it is delivered). `none` prefills a
   closed `<think></think>`, so zero deliberation is possible.
-  - `none` or `low` for agent loops and oracle-gated delegation — the loop is
-    the deliberation. `low` is the default for `delegate_verified`, because a
-    little sanctioned thinking keeps the deliberation out of the artifact:
-    at `none` a winning file once carried three abandoned attempts, a
-    `while(true)` and two magic-number "bounds", all invisible to the suite.
-    The built-in linter gates every round on exactly those classes plus
-    reasoning-in-comments — it is a GATE, not a score, so best-of-N selects for
-    drafts that pass tests AND lint. `lint=False` disables it.
-  - `low`/`medium` for one-shot judgment calls with no oracle.
-  - `xhigh` only for hard standalone problems with a generous `max_tokens` —
-    reasoning and output share one budget, and a small budget can be spent
-    entirely on deliberation, returning an EMPTY completion.
+  **Route by task COMPLEXITY, not by cost intuition.** The intuition is that a
+  cheap level is the thrifty choice; on hard work it is the opposite.
+  - **`low` for SIMPLE delegated work** — one function to a clear spec, a port,
+    boilerplate, a mechanical refactor, anything the oracle fully pins. This is
+    the default on every delegation tool and should stay that way.
+  - **`xhigh` for COMPLEX work** — multi-file reasoning, a subtle invariant, an
+    algorithm with real edge cases, anything where a wrong first attempt costs a
+    revision round. It spends more per CALL and less across the TASK: fewer
+    mistakes means less self-review and fewer bounces, so the context you were
+    trying to save by thinking less is spent re-explaining the failure instead.
+  - **Escalate on the bounce.** A revision at the level that just failed tends
+    to reproduce the failure. Spend the second of your two bounces on `xhigh`
+    rather than on a repeat.
+  - **`xhigh` buys accuracy with WALL CLOCK, not just tokens.** A single call
+    can deliberate for many minutes on a dense model before the first output
+    token, and it is bounded by `WORKER_TIMEOUT_S`, not by `round_timeout`
+    (which gates only the verify command). Multiply by `samples` before starting
+    a multi-sample run at `xhigh` — that is an hour-scale job, not a coffee
+    break. `low` where it is sufficient is a latency decision as much as a cost
+    one.
+  - **The budget guard is automatic but not free.** Reasoning and output share
+    `max_tokens`, so a deliberative level on a tight budget can spend everything
+    thinking and return an EMPTY completion. The server now raises `max_tokens`
+    to `DELIBERATIVE_MIN_TOKENS` whenever you ask for `high`/`xhigh`, and says
+    so when the context window cannot house it — read that line rather than
+    wondering why a call came back blank.
+  - `none` only where the artifact is not the point. At `none` the deliberation
+    moves INTO the code: a winning file once carried three abandoned attempts, a
+    `while(true)` and two magic-number "bounds", all invisible to the suite. The
+    built-in linter gates every round on exactly those classes plus
+    reasoning-in-comments — a GATE, not a score, so best-of-N selects for drafts
+    that pass tests AND lint. `lint=False` disables it.
 - **The prefill tax is the real cost of a dense model.** Keep delegation prompts
   inside `WORKER_MAX_PROMPT_TOKENS` (12000); in agent loops rely on prefix
   caching.
@@ -396,7 +416,10 @@ elsewhere.
 because reasoning and output share one budget — a cap above that can never fire
 and the call grinds to the budget then returns empty at twice the wall clock.
 `WORKER_CTX_TOKENS` must cover prompt + `max_tokens` or you get CONTEXT OVERFLOW
-before the call is made. If `worker_status` says DOWN:
+before the call is made — and it must be set to match the context length the
+model was actually loaded with, or `high`/`xhigh` silently get less headroom
+than they need (`WORKER_DELIBERATIVE_MIN_TOKENS` is the floor the server raises
+them to). If `worker_status` says DOWN:
 
 ```
 lms server start --port 1234 && lms load qwen/qwen3.8-27b --context-length 65536 --gpu max
@@ -405,8 +428,9 @@ lms server start --port 1234 && lms load qwen/qwen3.8-27b --context-length 65536
 (needs LM Studio's model-loading guardrails on Relaxed). No local fallback
 roster — if the worker is unusable, degrade to Tier 2.
 
-**Sizing agentic runs.** Worst case is samples × `max_iterations` ×
-`round_timeout`. A discovery task on a real repo can spend most of its
+**Sizing agentic runs.** Worst case is samples × `max_iterations` × the slower
+of the model call and `round_timeout` — at `low` the verify command usually
+dominates, at `xhigh` the model call does, by a wide margin. A discovery task on a real repo can spend most of its
 iterations reading, so give agentic runs `max_iterations` ≥ 14 and expect the
 first half to be reads. Long loops are safe: the tools are async wrappers that
 heartbeat per iteration, so the MCP idle abort — which is about SILENCE, not
