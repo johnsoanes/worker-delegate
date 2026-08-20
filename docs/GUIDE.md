@@ -229,10 +229,13 @@ that just failed tends to reproduce the failure.
 Two things `xhigh` costs that `low` does not:
 
 - **Wall clock, not just tokens.** A single call can deliberate for many
-  minutes on a dense model before the first output token. It is bounded by
+  minutes on a dense model before the first output token — on one small task
+  here, `xhigh` took several times the wall clock of `low` and returned
+  slightly *less* output, which is the shape you should expect: the extra
+  budget goes into deliberation, not into a longer answer. It is bounded by
   `WORKER_TIMEOUT_S`, *not* by `round_timeout` (which gates only the verify
-  command), so multiply by `samples` before starting a multi-sample run at
-  `xhigh` — that is an hour-scale job.
+  command). `delegate_verified` makes one call per sample plus one per
+  revision, so multiply before starting a multi-sample run at `xhigh`.
 - **Budget.** Reasoning and output share `max_tokens`, so a deliberative level
   on a tight budget can spend the whole thing thinking and return an empty
   completion. The server raises `max_tokens` to
