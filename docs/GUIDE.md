@@ -212,11 +212,38 @@ unbounded loops, magic loop bounds, DST-unsafe millisecond arithmetic, and
 reasoning left behind in comments. It is a gate, not a score — a hit makes the
 round red, so selection favours drafts that pass tests *and* lint.
 
-**Thinking is per-request.** `reasoning_effort` is sent on every call:
-`none` | `minimal` | `low` | `medium` | `high` | `xhigh`. The loops default to
-`low`. At `none` the model still deliberates — it just does it *in the file*,
-leaving abandoned attempts in the code. A little sanctioned thinking keeps that
-out of the artifact.
+**Thinking is per-request — route it by task complexity.** `reasoning_effort`
+is sent on every call: `none` | `minimal` | `low` | `medium` | `high` |
+`xhigh`. The delegation tools default to `low`, which is right for **simple**
+work: one function to a clear spec, a port, boilerplate, a mechanical refactor,
+anything the oracle fully pins.
+
+**Use `xhigh` for complex work** — multi-file reasoning, a subtle invariant, an
+algorithm with real edge cases, anything where a wrong first attempt costs a
+revision round. It spends more tokens per *call* and fewer across the *task*,
+because the model makes fewer mistakes and needs less self-review; the context
+you tried to save by thinking less gets spent re-explaining the failure
+instead. Escalate on a bounce for the same reason — a revision at the level
+that just failed tends to reproduce the failure.
+
+Two things `xhigh` costs that `low` does not:
+
+- **Wall clock, not just tokens.** A single call can deliberate for many
+  minutes on a dense model before the first output token. It is bounded by
+  `WORKER_TIMEOUT_S`, *not* by `round_timeout` (which gates only the verify
+  command), so multiply by `samples` before starting a multi-sample run at
+  `xhigh` — that is an hour-scale job.
+- **Budget.** Reasoning and output share `max_tokens`, so a deliberative level
+  on a tight budget can spend the whole thing thinking and return an empty
+  completion. The server raises `max_tokens` to
+  `WORKER_DELIBERATIVE_MIN_TOKENS` (default 24000) whenever you ask for
+  `high`/`xhigh`, and says so when the context window cannot house it. Set
+  `WORKER_CTX_TOKENS` to match the context length the model was loaded with,
+  or the deliberative levels quietly get less headroom than they need.
+
+At `none` the model still deliberates — it just does it *in the file*, leaving
+abandoned attempts in the code. A little sanctioned thinking keeps that out of
+the artifact.
 
 ## Getting good results
 

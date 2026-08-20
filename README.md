@@ -84,6 +84,8 @@ Structural, not advisory — a stated property gets ignored, a refusal does not:
   a real score
 - **A built-in linter gates every round** on unbounded loops, magic bounds,
   DST-unsafe millisecond arithmetic and reasoning left in comments
+- **`high`/`xhigh` calls get their budget raised** so deliberation cannot eat
+  the whole of `max_tokens` and return an empty completion
 
 ## Configuration
 
@@ -96,7 +98,8 @@ Environment variables on the MCP server entry:
 | `WORKER_VISION_MODEL` | the worker | render judge for UI tasks |
 | `WORKER_TIMEOUT_S` | 1200 | wall-clock budget per request |
 | `WORKER_MAX_PROMPT_TOKENS` | 12000 | oversize guard |
-| `WORKER_CTX_TOKENS` | 32768 | must cover prompt + max_tokens |
+| `WORKER_CTX_TOKENS` | 32768 | must cover prompt + max_tokens; match the loaded context length |
+| `WORKER_DELIBERATIVE_MIN_TOKENS` | 24000 | max_tokens floor the server raises `high`/`xhigh` calls to |
 | `WORKER_TEMPERATURE` | unset | unset = serving defaults |
 
 ## Licence
