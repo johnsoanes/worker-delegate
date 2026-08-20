@@ -383,9 +383,24 @@ elsewhere.
     revision round. It spends more per CALL and less across the TASK: fewer
     mistakes means less self-review and fewer bounces, so the context you were
     trying to save by thinking less is spent re-explaining the failure instead.
-  - **Escalate on the bounce.** A revision at the level that just failed tends
-    to reproduce the failure. Spend the second of your two bounces on `xhigh`
-    rather than on a repeat.
+  - **Escalate on the bounce — the loops now do this for you.** A revision at
+    the level that just failed tends to re-derive the same wrong reasoning from
+    the same prompt, so `delegate_verified` runs revision rounds at `xhigh`
+    while drafts stay at `low` (`escalate_revisions=False` to disable, for a
+    controlled comparison). On the MANUAL path — `revise_task` — it is still
+    yours to pass: spend the second of your two bounces on `xhigh`.
+  - **The open question answers itself from real work.** Whether the extra
+    deliberation actually pays is NOT established here — measured on two
+    self-contained single-file tasks, `low` went green first-call every time
+    and `xhigh` cost several times the wall clock, more returned context and
+    far more variance for an identical result. That says the saving needs
+    mistakes to exist before it can prevent them; it says nothing about the
+    shapes this worker is documented to be WORSE at (scattered edits in a large
+    file, long multi-item outputs, multi-turn discovery). So every revision
+    round is logged to `~/.worker-delegate.log` with its draft level, revision
+    level, passes before/after and whether it improved. Read that log rather
+    than building synthetic benchmarks: the tasks that reached a revision round
+    are, by definition, the ones `low` could not do.
   - **`xhigh` buys accuracy with WALL CLOCK, not just tokens.** A single call
     can deliberate for many minutes on a dense model before the first output
     token, and it is bounded by `WORKER_TIMEOUT_S`, not by `round_timeout`
@@ -459,7 +474,12 @@ when they fire:
 - A build that died before any test ran is reported as HARNESS FAULT with a
   reproduce command, not scored.
 - An unparsed test runner is announced, because best-of-N is inert without a
-  real score.
+  real score. Recognised runners now include Python's stdlib `unittest`, whose
+  summary carries no "N passed" line at all — without that it scored via exit
+  code, and the ratchet could not tell one passing test from sixteen.
+- Revision rounds escalate their deliberation level above the draft that
+  failed, and each is logged with passes before/after so the evidence for
+  whether that pays accumulates from real work.
 
 Each of these exists because it silently produced a confident wrong answer once.
 When one fires, the message is the diagnosis — read it rather than working

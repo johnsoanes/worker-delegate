@@ -257,6 +257,38 @@ _SANDBOX_SKIP = shutil.ignore_patterns(
     ".ruff_cache", ".tox", "*.egg-info",
 )
 
+# Python's stdlib unittest prints no "N passed" line at all — only
+# "Ran N tests", then "OK" or "FAILED (failures=X, errors=Y)". Without this it
+# falls through to the binary exit-code fallback, which makes best-of-N and the
+# ratchet inert on any stdlib-unittest project (found 2026-08-20: a revision
+# that went 0 -> 1 test could not be distinguished from one that went 0 -> 16).
+# Derive passes the same way _parse_xctest does: ran - failures - errors.
+_UNITTEST_RAN = re.compile(r"^Ran (\d+) tests? in ", re.M)
+_UNITTEST_BAD = re.compile(r"^FAILED \((.*)\)\s*$", re.M)
+_UNITTEST_N = re.compile(r"(?:failures|errors)=(\d+)")
+_UNITTEST_SKIP = re.compile(r"^(?:OK|FAILED) \(.*?skipped=(\d+)", re.M)
+
+
+def _parse_unittest(out: str):
+    """(passes, fails) from stdlib unittest, or None if it did not run.
+
+    Takes the LAST "Ran N tests" — a verify_cmd may chain several suites, and
+    the earlier counts would otherwise mask a later failure.
+    """
+    ran = _UNITTEST_RAN.findall(out)
+    if not ran:
+        return None
+    total = int(ran[-1])
+    bad = _UNITTEST_BAD.findall(out)
+    fails = sum(int(n) for group in bad for n in _UNITTEST_N.findall(group))
+    # Skipped tests are neither passes nor failures: counting them as passes
+    # would let a suite that skips everything read as fully green, which is
+    # the "green must mean it did the work" failure this harness exists to
+    # prevent. unittest prints them on the OK/FAILED line as "skipped=N".
+    skipped = sum(int(n) for n in _UNITTEST_SKIP.findall(out))
+    return max(0, total - fails - skipped), fails
+
+
 _PASS_PATTERNS = [                       # (passes, fails) from common runners
     # "ℹ pass 2" (node spec reporter) and "# pass 21" (TAP) — same shape.
     # NB the marker glyph is \w to Python, so match it positionally, not by class.
@@ -585,6 +617,11 @@ def _run_verify(cmd: str, cwd: Path, timeout: float) -> dict:
     xc = _parse_xctest(out)          # before the generic patterns: swift-testing
     if xc:                           # also prints "... 0 tests ... passed", which
         passes, fails = xc           # a "(\d+) passed" rule would misread as 0.
+    if not xc:
+        ut = _parse_unittest(out)    # stdlib unittest prints no "N passed" line
+        if ut:
+            passes, fails = ut
+            xc = True                # skip the generic patterns below
     for pat_p, pat_f in ([] if xc else _PASS_PATTERNS):
         mp, mf = pat_p.search(out), pat_f.search(out)
         # Accept the pair when EITHER side matches: a run where every test
@@ -698,6 +735,18 @@ _DELIBERATIVE = ("high", "xhigh")
 # land: at 24000 the cap sits at 14400, leaving 9600 for output.
 DELIBERATIVE_MIN_TOKENS = int(
     os.environ.get("WORKER_DELIBERATIVE_MIN_TOKENS", "24000"))
+
+
+def _escalate(level: str) -> str:
+    """Level to retry a FAILED round at.
+
+    A revision at the level that just failed tends to reproduce the failure —
+    the model re-derives the same wrong reasoning from the same prompt. This
+    is the doctrine's escalate-on-the-bounce rule made structural, because
+    advisory prose in a docstring is not read by the loop that does the
+    revising.
+    """
+    return "xhigh" if level in ("", "none", "minimal", "low", "medium") else level
 
 
 def _headroom(level: str, max_tokens: int) -> tuple[int, str]:
@@ -1378,6 +1427,7 @@ def _delegate_verified_impl(
     max_tokens: int = 16384,
     round_timeout: float = 120.0,
     reasoning: str = "low",
+    escalate_revisions: bool = True,
     lint: bool = True,
     ctx=None,
 ) -> str:
@@ -1481,6 +1531,15 @@ def _delegate_verified_impl(
             "none" is structural off (the template prefills a closed
             <think></think>). Avoid it for artifacts — the deliberation
             moves INTO the code as abandoned attempts left executing.
+        escalate_revisions: retry failed rounds at a HIGHER deliberation level
+            than the draft that failed (default True). A revision at the level
+            that just failed tends to re-derive the same wrong reasoning from
+            the same prompt, so anything below "high" is escalated to "xhigh"
+            for revision rounds only. Each round is logged with its level and
+            whether it improved, so the evidence for whether escalation pays
+            accumulates from real work rather than from synthetic benchmarks.
+            Set False for a controlled comparison where every round must run
+            at the same level.
         lint: run the built-in defect-class linter on every draft (default
             True). It is a GATE, not a score: a hit makes the round red, so
             best-of-N selects for drafts that pass tests AND lint. Catches
@@ -1546,13 +1605,18 @@ def _delegate_verified_impl(
     best: dict | None = None
     all_failing: list[set] = []
 
-    def attempt(label: str, prompt: str) -> dict | None:
-        """One worker call → write files → verify. None if unusable."""
+    def attempt(label: str, prompt: str, level: str = "") -> dict | None:
+        """One worker call → write files → verify. None if unusable.
+
+        `level` overrides the run's reasoning level for this call only, so a
+        revision round can deliberate harder than the draft that failed.
+        """
+        lvl = level or reasoning
         try:
             raw = _call_worker(
                 [{"role": "system", "content": _system_prompt(worker_model)},
                  {"role": "user", "content": prompt}], max_tokens=max_tokens,
-                model=worker_model, reasoning=reasoning)
+                model=worker_model, reasoning=lvl)
         except (httpx.HTTPError, KeyError, json.JSONDecodeError) as e:
             log.append(f"{label}: worker unavailable ({type(e).__name__})")
             return None
@@ -1671,6 +1735,8 @@ def _delegate_verified_impl(
         rev += 1
         _beat(ctx, f"revision {rev}/{max_revisions}", max(1, samples) + rev, max(1, samples) + max_revisions)
         cur = "\n".join(f"```{rel}\n{(sandbox / rel).read_text()}\n```" for rel in targets)
+        rev_level = _escalate(reasoning) if escalate_revisions else reasoning
+        before = best["passes"]
         r = attempt(f"revision {rev}",
                     _VERIFIED_CONTRACT
                     + "## REVISION TASK\nThe code below fails the tests shown. "
@@ -1679,12 +1745,23 @@ def _delegate_verified_impl(
                     + f"## ORIGINAL TASK\n{task_spec}\n\n"
                     + f"## VERIFIER OUTPUT (verbatim)\n{best['output']}\n\n"
                     + f"## CURRENT FILES\n{cur}\n\nFILES YOU MAY WRITE: "
-                    + ", ".join(targets))
+                    + ", ".join(targets),
+                    level=rev_level)
         if not r:
+            # Record the round even when it produced nothing usable, or the
+            # accumulated evidence silently over-states how often escalation
+            # helps.
+            _log({"event": "revision", "level": rev_level,
+                  "draft_level": reasoning, "rev": rev, "usable": False})
             restore(best)
             continue
         better = (r["passes"], -r["fails"]) > (best["passes"], -best["fails"])
-        log.append(f"revision {rev}: {r['passes']}/{r['passes'] + r['fails']} "
+        _log({"event": "revision", "level": rev_level, "draft_level": reasoning,
+              "rev": rev, "usable": True, "improved": better,
+              "passes_before": before, "passes_after": r["passes"],
+              "green": r["ok"]})
+        log.append(f"revision {rev} ({rev_level}): "
+                   f"{r['passes']}/{r['passes'] + r['fails']} "
                    + ("accepted" if better else "REVERTED (no improvement)"))
         if better:
             best = r
@@ -2594,6 +2671,7 @@ async def delegate_verified(
     max_tokens: int = 16384,
     round_timeout: float = 120.0,
     reasoning: str = "low",
+    escalate_revisions: bool = True,
     lint: bool = True,
     ctx: Context = None,
 ) -> str:
@@ -2607,7 +2685,7 @@ async def delegate_verified(
             reference_png=reference_png, max_visual_revisions=max_visual_revisions,
             worker_model=worker_model, samples=samples, max_revisions=max_revisions,
             max_tokens=max_tokens, round_timeout=round_timeout, reasoning=reasoning,
-            lint=lint, ctx=ctx))
+            escalate_revisions=escalate_revisions, lint=lint, ctx=ctx))
 
 
 @mcp.tool()
