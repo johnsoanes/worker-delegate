@@ -248,6 +248,22 @@ At `none` the model still deliberates — it just does it *in the file*, leaving
 abandoned attempts in the code. A little sanctioned thinking keeps that out of
 the artifact.
 
+**Revision rounds escalate automatically.** A revision at the level that just
+failed tends to re-derive the same wrong reasoning from the same prompt, so
+`delegate_verified` runs its revision rounds at `xhigh` while drafts stay at
+`low`. Pass `escalate_revisions=False` if you want every round at one level.
+
+**Whether that pays is an open question, and the tool collects the answer.**
+Measured here on two self-contained single-file tasks, `low` went green on the
+first call every time, so `xhigh` had no mistakes to prevent and cost several
+times the wall clock for an identical result. That does not settle the harder
+shapes — scattered edits in a large file, long multi-item outputs, multi-turn
+discovery — so every revision round is written to `~/.worker-delegate.log` with
+its draft level, revision level, passes before and after, and whether it
+improved. The tasks that reach a revision round are by definition the ones
+`low` could not do, which makes that log better evidence than any benchmark you
+could construct.
+
 ## Getting good results
 
 **Write the oracle first, and make it fail.** The worker never sees your tests.

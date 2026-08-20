@@ -31,7 +31,7 @@ model find its own context.
 | tool | what it does | use when |
 |---|---|---|
 | `delegate_task` | one round trip: spec + context in, PLAN + diff out | you can name every file |
-| `delegate_verified` | best-of-N drafts in a sandbox, scored against your test command, revised under a ratchet | you have an oracle |
+| `delegate_verified` | best-of-N drafts in a sandbox, scored against your test command, revised under a ratchet at a higher reasoning level | you have an oracle |
 | `delegate_agentic` | the model discovers its own context and edits surgically | finding the context *is* the work |
 | `ask_worker` | synthesis over a file bundle you assembled | reading, never retrieval |
 | `worker_status` | is the endpoint up, which model | before a batch |
@@ -86,6 +86,9 @@ Structural, not advisory — a stated property gets ignored, a refusal does not:
   DST-unsafe millisecond arithmetic and reasoning left in comments
 - **`high`/`xhigh` calls get their budget raised** so deliberation cannot eat
   the whole of `max_tokens` and return an empty completion
+- **Revision rounds escalate above the level that failed**, and each is logged
+  with passes before/after, so the evidence for whether that pays accumulates
+  from real work instead of synthetic benchmarks
 
 ## Configuration
 
