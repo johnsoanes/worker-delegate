@@ -118,6 +118,32 @@ For UI work, add `render_cmd` and `judge_spec` and the model — a VLM — judge
 screenshot of its own output after the tests pass, with named visual defects
 driving extra rounds under the same ratchet.
 
+### Choosing between them: where the context is, then what the signal looks like
+
+The three tools above split on **where the context lives** — can you name the
+files, or is finding them the work. There is a second axis that matters just as
+much and is easier to miss: **does each iteration produce a number that moves?**
+
+`delegate_verified` is an *open* loop. It picks a value blind, samples N times,
+and keeps the best. `delegate_agentic` is a *closed* loop — it reads its own
+result back and steers on it. So the question is not only where the context is,
+it is whether the worker can see the effect of what it just did.
+
+- **A graded scalar that moves → loop.** Tuning a constant against a measurable
+  ratio has a gradient to follow, and best-of-N cannot buy that at any sample
+  count. Worked example: tuning a physics constant against a target window,
+  `delegate_verified` failed twice (reasoning runaway at `xhigh`, nothing at
+  `medium`) because it was guessing blind. `delegate_agentic` read the measured
+  ratio back, changed one constant, and finished in minutes.
+- **Pass/fail with no gradient → do not loop.** Open-ended logic repair reads
+  "still broken" every iteration, so there is nothing to steer on: the loop
+  wanders and the ratchet reverts everything. Same tool, same session, on a
+  logic bug: over an hour, stalled, shipped nothing. Note *why* it did not fail
+  fast — nothing was getting worse, and there is no guard for "not improving",
+  only for breaking.
+
+Graded-scalar tuning yes; open-ended logic repair no.
+
 ### 3. `delegate_agentic` — finding the context *is* the work
 
 ```
@@ -359,8 +385,14 @@ thing that makes a local model usable at all.
 - **Design judgement a green oracle cannot see.** The outbox queue compiled,
   passed, and modelled "no reply at all" as impossible — the common offline
   case. A human caught it.
+- **Open-ended logic repair in a loop.** `delegate_agentic` needs a signal that
+  moves. Given a pass/fail bug with no gradient it reads "still broken" every
+  iteration, wanders, and the ratchet reverts the lot — over an hour for nothing
+  in one measured case. It does not fail fast, because nothing is getting worse.
 - **UI.** Not a quality problem: nothing here can run the application and look
-  at it.
+  at it. Defects that only a screen reveals — geometry wound inside-out, swapped
+  axes, a selector that always picks the same branch — are structurally
+  invisible to a headless suite, however green it is.
 
 ### Read these numbers carefully
 
