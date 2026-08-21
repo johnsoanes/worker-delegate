@@ -27,7 +27,11 @@ final review. Everything below that goes down a tier.
 
 ### 1. Routing
 
-Ask two questions: **is there an oracle?** and **do I already know which files?**
+Ask three questions: **is there an oracle?**, **do I already know which
+files?**, and **does each iteration produce a number that MOVES?**
+
+The first two decide which tool CAN do the work. The third decides whether a
+loop is worth paying for, and it is the one that gets skipped.
 
 - **Oracle exists, and I can name the files** → `delegate_verified`. Best-of-N
   drafts scored against your test command in a sandbox. The fastest path, and
@@ -43,6 +47,26 @@ Ask two questions: **is there an oracle?** and **do I already know which files?*
   only oracle is the compiler, or anything visual on a real device.
 - **No oracle and it needs judgment** → you. This is the only tier that should
   be reading files to form an opinion.
+
+**The SIGNAL SHAPE decides between sampling and looping, and it is a different
+axis from where the context lives.** Best-of-N is OPEN loop: it picks a value
+blind and hopes one of N samples lands. An agentic run is CLOSED loop: it reads
+its own result back and steers. So the question is not where the context is —
+it is whether the worker can SEE THE EFFECT of what it just did.
+- **A graded scalar that moves → loop.** Tuning a constant against a measurable
+  ratio has a gradient to follow, and best-of-N cannot buy that at any sample
+  count. Field case (a driving game's handling): `delegate_verified` failed
+  twice — reasoning runaway at `xhigh`, nothing at `medium` — because it was
+  guessing a constant blind against a target window. `delegate_agentic` read
+  the ratio back, changed ONE constant, and finished in minutes; the car went
+  from 21% to 75% on-road.
+- **Pass/fail with no gradient → do NOT loop.** Open-ended logic repair reads
+  "still broken" every iteration, so there is nothing to steer on: the loop
+  wanders and the ratchet reverts everything. Field case, SAME tool and same
+  session: over an hour burned, stalled, shipped nothing. Note WHY it did not
+  fail fast — nothing was getting worse, and there is no guard for "not
+  improving", only for breaking. Graded-scalar tuning yes; open-ended logic
+  repair no.
 
 Never block on an unavailable worker — degrade one tier and continue. Never
 delegate what you cannot spec precisely in one message.
