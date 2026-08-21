@@ -375,20 +375,35 @@ specs, interactive debugging, and final review of all worker output.
 ### 12. The setup
 
 **The worker: `qwen/qwen3.8-27b`** — one model for all local work, including
-vision. Dense 27B, MLX 8-bit, VLM, trained for tool use. Chosen on
-quality-per-attempt, not throughput. The 8-bit is the standard, not the 4-bit:
-8-bit post-training quantisation is near-lossless while the 4-bit is a naive
-non-QAT quant of unmeasured quality, and precision loss has bitten twice
-elsewhere.
+vision. Dense 27B, MLX **4-bit**, VLM, trained for tool use. Chosen on
+quality-per-attempt, not throughput.
 
-- **Request and load by the BASE KEY `qwen/qwen3.8-27b`, never `@8bit`.** The
-  8-bit is pinned as LM Studio's `selectedVariant`, so the base key IS the
-  8-bit. The `@variant` suffix is not a stable name: `lms load ...@8bit` says
-  "Model not found", and an API request for `@8bit` while the weights are
-  resident under the base name makes LM Studio JIT-load a second copy under a
-  new identifier, then fail as "Operation canceled" with no completion. The
-  server's resolver maps any name to the loaded instance, but every default is
-  the base key so nothing ever ASKS for a load.
+- **The 4-bit is the standard.** Measured head-to-head against the 8-bit on one
+  battery at temperature 0, same harness, same prompts: identical scores on
+  every check — a 15-function module against a 16-test oracle, unicode slugs,
+  month-end anchor drift, largest-remainder pence splitting, duration parsing —
+  plus a clean `delegate_agentic` run that made five well-formed tool calls,
+  traced a bug two files away from the failing test, and fixed it surgically.
+  Seven of eight prompts diverged byte-wise; not one divergence became a wrong
+  answer. Take it for the MEMORY (16 GB vs 29.5 GB), not the speed — the
+  wall-clock gain was marginal and inconsistent, one prompt actively slower.
+- **The 4-bit DRAFTER finding does not apply to the worker.** A 1-layer MTP
+  drafter died at 4-bit (acceptance 80% to zero). That is a result about a
+  single-layer head with no redundancy, not about a 27B dense model. Reading it
+  as the latter is what left the 8-bit pinned, unmeasured, and costing double
+  the memory for nothing.
+- **No variant suffix is a loadable key, in either direction.** `@8bit`,
+  `@4bit`, `lmstudio-community/...-mlx-4bit`, `qwen3.8-27b-mlx@4bit` — every
+  form returns "Model not found". Only the bare hub key resolves, and it loads
+  whatever LM Studio's GUI has selected. **Changing variant is a GUI action;
+  the CLI cannot do it.**
+- **VERIFY WHICH WEIGHTS ARE RESIDENT — the obvious instruments lie.** The REST
+  `/api/v0/models` `quantization` field reported "4bit" while the 8-bit was
+  resident; `lms ls` reports the smallest variant's size whatever is loaded.
+  Only the footprint in `lms ps` separates them (16.08 GB vs 29.53 GB), and
+  `worker_status` now prints it for exactly this reason. A reload can change
+  variant silently and nothing else says so — which is how this setup ran for
+  months without anyone knowing which weights were answering.
 - **One resident model is a rule, not a preference.** opencode, the worker MCP
   and the render judge all point at the same key, so LM Studio never swaps
   models mid-task. A second big model reintroduces the eviction race that kills
@@ -461,10 +476,15 @@ than they need (`WORKER_DELIBERATIVE_MIN_TOKENS` is the floor the server raises
 them to). If `worker_status` says DOWN:
 
 ```
-lms server start --port 1234 && lms load qwen/qwen3.8-27b --context-length 65536 --gpu max
+lms server start --port 1234 && lms load qwen/qwen3.8-27b --gpu max && lms ps
 ```
 
-(needs LM Studio's model-loading guardrails on Relaxed). No local fallback
+(needs LM Studio's model-loading guardrails on Relaxed). **Read the `lms ps`
+size**: 16.08 GB is the intended 4-bit, 29.53 GB means the GUI has the 8-bit
+selected and you are running double the memory for no measured gain.
+`--context-length` is not reliably honoured — the loader picked 233984 when
+asked for 131072 — so set `WORKER_CTX_TOKENS` from what `lms ps` reports rather
+than from what you requested. No local fallback
 roster — if the worker is unusable, degrade to Tier 2.
 
 **Sizing agentic runs.** Worst case is samples × `max_iterations` × the slower
@@ -521,7 +541,9 @@ around it.
   on the same chip in a different stack, and by Apple's own drafter paper.
   Corollaries: MLX conversions strip `mtp.*` weights, so
   `--speculative-draft-mtp` in LM Studio is a silent no-op on MLX; and
-  quantising a small drafter to 4-bit kills it outright while 8-bit preserves it.
+  quantising a small DRAFTER to 4-bit kills it outright while 8-bit preserves
+  it — a statement about single-layer heads only, which does NOT generalise to
+  the 27B worker (measured: 4-bit and 8-bit score identically there).
 - **Model-specific prompt tuning dies with its model.** A rule-set written
   against one retired model's failures measurably HURT every other model it was
   tried on. The server sends one minimal prompt. If a future worker seems to

@@ -2689,6 +2689,31 @@ async def delegate_verified(
 
 
 @mcp.tool()
+def _resident_weights() -> str:
+    """What is ACTUALLY loaded, by memory footprint.
+
+    Best-effort and LM Studio specific; returns "" anywhere else, so the rest
+    of the server stays endpoint-agnostic. Worth the special case because
+    every cheaper signal has been caught lying (2026-08-20): the REST
+    /api/v0/models `quantization` field reported "4bit" while the 8-bit was
+    resident, and `lms ls` reports the smallest variant's size regardless of
+    what is loaded. Only the resident footprint distinguishes them, and a
+    silent quant downgrade otherwise looks exactly like a normal restart.
+    """
+    try:
+        out = subprocess.run(["lms", "ps"], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in out.splitlines():
+        f = line.split()
+        # IDENTIFIER MODEL STATUS SIZE UNIT ... — take the number before GB/GiB
+        for i, tok in enumerate(f):
+            if tok in ("GB", "GiB") and i and MODEL.split("/")[-1][:8].lower() in line.lower():
+                return f"{f[i-1]} {tok} resident ({f[1] if len(f) > 1 else '?'})"
+    return ""
+
+
 def worker_status() -> str:
     """Check whether the worker endpoint is up and which model it serves.
     Call this before a big delegation batch, or when delegate_task fails."""
@@ -2702,7 +2727,13 @@ def worker_status() -> str:
             return (f"UP BUT WORKER MODEL MISSING — endpoint {BASE_URL} is "
                     f"serving [{', '.join(models) or 'nothing'}], no match for "
                     f"'{MODEL}'. {START_HINT}")
-        return f"UP — endpoint {BASE_URL}, serving: {', '.join(models) or 'unknown'}"
+        weights = _resident_weights()
+        return (f"UP — endpoint {BASE_URL}, serving: "
+                f"{', '.join(models) or 'unknown'}"
+                + (f"\n  WEIGHTS: {weights} — check this against the quant you "
+                   f"expect. A reload can silently bring up a different "
+                   f"variant, and no other field reports it reliably."
+                   if weights else ""))
     except httpx.HTTPError as e:
         return (f"DOWN — {BASE_URL} unreachable ({type(e).__name__}). "
                 f"{START_HINT}")
