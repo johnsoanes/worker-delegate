@@ -290,6 +290,40 @@ improved. The tasks that reach a revision round are by definition the ones
 `low` could not do, which makes that log better evidence than any benchmark you
 could construct.
 
+## Know which weights are answering
+
+If your endpoint serves a model that ships in several quantisations, check
+which one is actually loaded — and do not trust the obvious field. On LM Studio
+the REST `/api/v0/models` `quantization` value reports catalogue metadata, not
+the loaded instance: it read `4bit` while the 8-bit weights were resident. The
+CLI's `lms ls` reports the smallest variant's size regardless of what is
+loaded. Only the resident footprint in `lms ps` distinguishes them.
+
+`worker_status` prints that footprint for exactly this reason. Compare it
+against the quantisation you expect, because a reload can change variant
+without saying so.
+
+Two related traps worth knowing:
+
+- **No `@variant` suffix is a loadable key.** `@4bit`, `@8bit`, the
+  `publisher/model-mlx-4bit` form — all return "Model not found". Only the bare
+  hub key resolves, and it loads whatever the GUI has selected. Changing
+  variant is a GUI action; the CLI cannot do it.
+- **`--context-length` is not reliably honoured.** Set your context budget from
+  what `lms ps` reports, not from what you asked for.
+
+On this setup the 4-bit and 8-bit of the same 27B scored identically across a
+temperature-0 battery — a 15-function module against a 16-test oracle, unicode
+slugs, month-end date anchoring, largest-remainder money splitting, duration
+parsing, and an agentic run that made five well-formed tool calls and fixed a
+bug two files from the failing test. Seven of eight prompts diverged byte-wise
+and none of the divergences was wrong. The 4-bit is worth taking for the
+halved memory; the wall-clock gain was marginal and inconsistent.
+
+Do not generalise from drafter results. A 1-layer MTP draft head collapses at
+4-bit; that is a property of a single-layer component with no redundancy, and
+says nothing about a 27B dense model.
+
 ## Getting good results
 
 **Write the oracle first, and make it fail.** The worker never sees your tests.

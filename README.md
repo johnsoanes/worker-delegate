@@ -89,6 +89,9 @@ Structural, not advisory — a stated property gets ignored, a refusal does not:
 - **Revision rounds escalate above the level that failed**, and each is logged
   with passes before/after, so the evidence for whether that pays accumulates
   from real work instead of synthetic benchmarks
+- **`worker_status` reports the resident weight footprint**, because a reload
+  can silently bring up a different quantisation and no other field reports it
+  reliably
 
 ## Configuration
 
@@ -98,6 +101,7 @@ Environment variables on the MCP server entry:
 |---|---|---|
 | `WORKER_BASE_URL` | `http://127.0.0.1:1234/v1` | any OpenAI-compatible endpoint |
 | `WORKER_MODEL` | — | model id, or a unique substring |
+| `WORKER_START_HINT` | built-in | shown when the endpoint is down; put your load command here |
 | `WORKER_VISION_MODEL` | the worker | render judge for UI tasks |
 | `WORKER_TIMEOUT_S` | 1200 | wall-clock budget per request |
 | `WORKER_MAX_PROMPT_TOKENS` | 12000 | oversize guard |
