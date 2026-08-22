@@ -67,7 +67,7 @@ REASONING_CAP = int(os.environ.get("WORKER_MAX_REASONING_TOKENS", "12000"))
 # <think></think>, so zero reasoning tokens are possible and the cap cannot
 # fire); the cap matters only for thinking=True calls. Substring match on the
 # resolved model id; WORKER_MAX_REASONING_TOKENS is the fallback for the rest.
-_REASONING_CAPS = {"qwen3.8": 32000}
+_REASONING_CAPS = {"qwen3.8": 32000, "qwen3.6": 32000, "ornith": 32000}
 
 
 def _reasoning_cap(model: str) -> int:
@@ -76,6 +76,20 @@ def _reasoning_cap(model: str) -> int:
         if key in name:
             return cap
     return REASONING_CAP
+
+
+def _cap_is_default(model: str) -> bool:
+    """True when the model matched no entry and took the env fallback.
+
+    Matters because the cap is what separates "thinking hard" from "stuck", so
+    an unlisted model is held to a different standard than a listed one. That
+    silently invalidates any A/B between them — measured 2026-08-22: a MoE
+    aborted at 12001 reasoning tokens while the dense model it was being
+    compared against had 32000 and never came close, and the 200-second gap
+    read as "the MoE is slow" rather than "the harness cut it off".
+    """
+    name = (model or MODEL).lower()
+    return not any(key in name for key in _REASONING_CAPS)
 TEMPERATURE = os.environ.get("WORKER_TEMPERATURE")  # unset -> server defaults
 CTX_TOKENS = int(os.environ.get("WORKER_CTX_TOKENS", "32768"))
 MAX_PROMPT_TOKENS = int(os.environ.get("WORKER_MAX_PROMPT_TOKENS", "12000"))
@@ -874,6 +888,10 @@ def _call_worker(messages: list[dict], max_tokens: int = 16384,
             f"with no output started (cap {cap}"
             + (f", bounded by max_tokens={max_tokens}" if cap < _reasoning_cap(model)
                else "")
+            + (f"; this model matches no _REASONING_CAPS entry so the cap is the "
+               f"WORKER_MAX_REASONING_TOKENS default — do NOT compare its timings "
+               f"against a listed model until you add it"
+               if _cap_is_default(payload.get("model", model)) else "")
             + "). Split the task by expected OUTPUT size, retry with "
             "thinking=False for mechanical conversions, or — if this model "
             "legitimately deliberates this long — raise max_tokens, which "
